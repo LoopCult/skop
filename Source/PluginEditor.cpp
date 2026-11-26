@@ -1,0 +1,639 @@
+#include "PluginEditor.h"
+#include <BinaryData.h>
+
+namespace
+{
+const auto cBg       = juce::Colour (0xff111111);
+const auto cHeader   = juce::Colour (0xff1a1a1a);
+const auto cAccent   = juce::Colour (0xffffe066);
+const auto cText     = juce::Colour (0xfff3f3ef);
+const auto cDim      = juce::Colour (0xff8d8d87);
+const auto cLineBtn  = juce::Colour (0xff4a4a4a);
+const auto cTeal     = juce::Colour (0xff5ee0c1);
+
+constexpr int W = 860, H = 420;
+constexpr int headerH = 38;
+
+juce::Typeface::Ptr typeface (bool bold)
+{
+    static const auto regular = juce::Typeface::createSystemTypefaceFor (BinaryData::InstrumentSansRegular_ttf, (size_t) BinaryData::InstrumentSansRegular_ttfSize);
+    static const auto heavy   = juce::Typeface::createSystemTypefaceFor (BinaryData::InstrumentSansBold_ttf, (size_t) BinaryData::InstrumentSansBold_ttfSize);
+    return bold ? heavy : regular;
+}
+
+juce::Font font (float size, bool bold = false)
+{
+    return juce::Font (juce::FontOptions (typeface (bold)).withHeight (size));
+}
+
+float interpolate (const float* xs, const float* ys, int n, float x)
+{
+    if (x <= xs[0]) return ys[0];
+    for (int i = 1; i < n; ++i)
+        if (x <= xs[i])
+            return ys[i - 1] + (ys[i] - ys[i - 1]) * (x - xs[i - 1]) / (xs[i] - xs[i - 1]);
+    return ys[n - 1];
+}
+
+float toDb (float amp) { return 20.0f * std::log10 (juce::jmax (amp, 1.0e-6f)); }
+
+// Amplitude axis (same curve as the Arkitekt scope): 0 at the centre line, 1 at the outer edge (0 dBFS).
+float scopePos (float amp)
+{
+    static const float db[]  = { -60.0f, -36.0f, -24.0f, -18.0f, -12.0f, -6.0f, 0.0f };
+    static const float pos[] = { 0.0f, 0.07f, 0.12f, 0.167f, 0.34f, 0.594f, 1.0f };
+    return interpolate (db, pos, 7, toDb (amp));
+}
+
+// Signed position of a sample value on the chosen axis, -1..1.
+float signedPos (float v, bool linear)
+{
+    if (linear) return juce::jlimit (-1.0f, 1.0f, v);
+    return v < 0.0f ? -scopePos (-v) : scopePos (v);
+}
+}
+
+// ---------------------------------------------------------------------------
+
+class SkopLook : public juce::LookAndFeel_V4
+{
+public:
+    SkopLook()
+    {
+        setColour (juce::PopupMenu::backgroundColourId, juce::Colour (0xff1a1a1a));
+        setColour (juce::PopupMenu::textColourId, cText);
+        setColour (juce::PopupMenu::highlightedBackgroundColourId, cAccent);
+        setColour (juce::PopupMenu::highlightedTextColourId, juce::Colours::black);
+        setDefaultSansSerifTypeface (typeface (false));
+    }
+
+    juce::Font getPopupMenuFont() override { return font (14.0f); }
+
+    void drawCornerResizer (juce::Graphics& g, int w, int h, bool over, bool dragging) override
+    {
+        g.setColour (cDim.withAlpha (over || dragging ? 1.0f : 0.7f));
+        for (int i = 1; i <= 3; ++i)
+        {
+            const float o = (float) i * 3.0f;
+            g.drawLine ((float) w - 1.0f, (float) h - o, (float) w - o, (float) h - 1.0f, 1.0f);
+        }
+    }
+
+    void drawToggleButton (juce::Graphics& g, juce::ToggleButton& b, bool over, bool) override
+    {
+        const auto r = b.getLocalBounds().toFloat();
+        const bool on = b.getToggleState();
+        const auto box = r.reduced (0.5f);
+        if (on) { g.setColour (cAccent); g.fillRoundedRectangle (box, 4.0f); }
+        else    { g.setColour (over ? cDim : cLineBtn); g.drawRoundedRectangle (box, 4.0f, 1.0f); }
+        g.setColour (on ? juce::Colours::black : cText);
+        g.setFont (font (13.0f, true));
+        g.drawText (b.getButtonText(), r.toNearestInt(), juce::Justification::centred);
+    }
+};
+
+// ---------------------------------------------------------------------------
+
+// The picture itself: one min/max envelope per column, in Sync (bar position) or Audio (zero-crossing) mode.
+class ScopeView : public juce::Component, private juce::Timer
+{
+public:
+    explicit ScopeView (SkopProcessor& p) : proc (p)
+    {
+        pMode = proc.apvts.getRawParameterValue ("mode");
+        pSync = proc.apvts.getRawParameterValue ("syncLen");
+        pAudio = proc.apvts.getRawParameterValue ("audioLen");
+        pChan = proc.apvts.getRawParameterValue ("channels");
+        pZoom = proc.apvts.getRawParameterValue ("zoom");
+        pAuto = proc.apvts.getRawParameterValue ("autoZoom");
+        pScale = proc.apvts.getRawParameterValue ("scale");
+        pFreeze = proc.apvts.getRawParameterValue ("freeze");
+        startTimerHz (30);
+    }
+
+    float autoGainDb() const { return 20.0f * std::log10 (autoGain); }
+
+    void refresh()
+    {
+        if (pFreeze->load() < 0.5f)
+        {
+            const int ch = juce::roundToInt (pChan->load());
+            if (pMode->load() > 0.5f)
+            {
+                const int ai = juce::jlimit (0, 5, juce::roundToInt (pAudio->load()));
+                skop::buildAudioColumns (proc.data, SkopProcessor::audioMs[ai], ch == 0 ? 0 : ch == 3 ? 1 : 2, mn, mx);
+                cursor = -1;
+            }
+            else
+            {
+                for (int c = 0; c < skop::numChans; ++c)
+                    for (int i = 0; i < skop::numCols; ++i)
+                    {
+                        mn[c][i] = proc.data.colMin[c][i].load (std::memory_order_relaxed);
+                        mx[c][i] = proc.data.colMax[c][i].load (std::memory_order_relaxed);
+                    }
+                cursor = proc.data.cursor.load (std::memory_order_relaxed);
+            }
+        }
+
+        // auto zoom: lift the loudest visible peak to about 90% of the height. The peak is held for 3 s and
+        // then released slowly (about 1 dB per second), so a sparse signal like a lone kick does not make the scale jump.
+        float peak = 1.0e-4f;
+        for (int c : shownChannels())
+            for (int i = 0; i < skop::numCols; ++i)
+                peak = juce::jmax (peak, std::abs (mn[c][i]), std::abs (mx[c][i]));
+        if (peak >= peakHold) { peakHold = peak; holdLeft = 3.0f; }
+        else if ((holdLeft -= 1.0f / 30.0f) <= 0.0f) peakHold = juce::jmax (peak, peakHold * 0.9965f);
+        const float target = peakHold < 0.003f ? 1.0f : juce::jlimit (1.0f, 63.0f, 0.9f / peakHold);   // no boosting of the noise floor
+        autoGain += (target - autoGain) * (target < autoGain ? 0.25f : 0.04f);
+        smoothColumns();
+        repaint();
+    }
+
+    void paint (juce::Graphics& g) override
+    {
+        const auto b = getLocalBounds().toFloat();
+        g.setColour (cBg);
+        g.fillRoundedRectangle (b, 4.0f);
+
+        const bool linear = pScale->load() > 0.5f;
+        const float gain = pAuto->load() > 0.5f ? autoGain : std::pow (10.0f, pZoom->load() / 20.0f);
+        const auto regions = layoutRegions();
+        const float left = 40.0f, right = b.getWidth() - 8.0f, top = 24.0f, bottom = b.getHeight() - 6.0f;
+        const int nReg = (int) regions.size();
+        const float regionH = (bottom - top) / (float) nReg;
+
+        // time axis + vertical grid
+        const bool audio = pMode->load() > 0.5f;
+        const auto ticks = timeTicks (audio);
+        g.setFont (font (11.0f));
+        for (size_t k = 0; k < ticks.size(); ++k)
+        {
+            const float x = left + (right - left) * ticks[k].first;
+            g.setColour (juce::Colour (0xff1f1f20));
+            g.fillRect (x - 0.5f, top, 1.0f, bottom - top);
+            g.setColour (cDim);
+            const bool last = k + 1 == ticks.size();
+            g.drawText (ticks[k].second, juce::Rectangle<float> (last ? x - 60.0f : x - 30.0f, 4.0f, last ? 60.0f : 60.0f, 14.0f).toNearestInt(),
+                        last ? juce::Justification::centredRight : juce::Justification::centred);
+        }
+        g.setColour (cDim);
+        g.drawText ("0", (int) left, 4, 40, 14, juce::Justification::centredLeft);
+
+        for (int k = 0; k < nReg; ++k)
+        {
+            const float y0 = top + (float) k * regionH, cy = y0 + regionH * 0.5f, half = regionH * 0.5f - 8.0f;
+
+            // amplitude grid: labels show the true level, so they move when the picture is zoomed
+            g.setFont (font (11.0f));
+            float lastY = -100.0f;
+            const std::vector<float> levels = linear ? std::vector<float> { 1.0f, 0.5f, 0.25f }
+                                                     : std::vector<float> { 0.0f, -6.0f, -12.0f, -18.0f, -24.0f, -36.0f, -48.0f };
+            for (float lv : levels)
+            {
+                const float amp = linear ? lv : std::pow (10.0f, lv / 20.0f);
+                if (amp * gain > 1.0001f) continue;
+                const float off = half * std::abs (signedPos (amp * gain, linear));
+                if (off < 6.0f || std::abs (off - lastY) < 15.0f) continue;
+                lastY = off;
+                for (int s = -1; s <= 1; s += 2)
+                {
+                    const float y = cy + (float) s * off;
+                    g.setColour (juce::Colour (0xff1f1f20));
+                    g.drawHorizontalLine ((int) y, left, right);
+                    g.setColour (cDim);
+                    g.drawText (linear ? juce::String (lv, 2) : (lv == 0.0f ? juce::String ("0") : juce::String ((int) lv)),
+                                0, (int) y - 7, 36, 14, juce::Justification::centredRight);
+                }
+            }
+            g.setColour (cDim);
+            g.drawText (juce::String (juce::CharPointer_UTF8 (linear ? "0" : "-\xe2\x88\x9e")), 0, (int) cy - 7, 36, 14, juce::Justification::centredRight);
+
+            for (auto& layer : regions[(size_t) k])
+                fillWave (g, layer.first, layer.second, cy, half, left, right, gain, linear);
+
+            g.setGradientFill (fadeGradient (juce::Colour (0xffd8e2ea).withAlpha (0.9f), left, right));   // the zero line fades like the wave
+            g.fillRect (left, (float) (int) cy, right - left, 1.0f);
+        }
+
+    }
+
+private:
+    using Layer = std::pair<int, juce::Colour>;   // channel and colour
+
+    // full colour for the first 55% of the width, then an eased fade to nothing at the right edge
+    static juce::ColourGradient fadeGradient (juce::Colour colour, float x0, float x1)
+    {
+        juce::ColourGradient grad (colour, x0, 0.0f, colour.withAlpha (0.0f), x1, 0.0f, false);
+        for (int k = 1; k < 12; ++k)
+        {
+            const float t = 0.55f + 0.45f * (float) k / 12.0f, u = (float) k / 12.0f;
+            const float smooth = u * u * (3.0f - 2.0f * u);
+            grad.addColour ((double) t, colour.withMultipliedAlpha (1.0f - smooth));
+        }
+        return grad;
+    }
+
+    // light [1 2 1] smoothing of the envelope, so the outline is calmer
+    void smoothColumns()
+    {
+        for (int c = 0; c < skop::numChans; ++c)
+            for (int pass = 0; pass < 2; ++pass)
+            {
+                const float* srcMn = pass == 0 ? mn[c] : smn[c];
+                const float* srcMx = pass == 0 ? mx[c] : smx[c];
+                float tmpMn[skop::numCols], tmpMx[skop::numCols];
+                for (int i = 0; i < skop::numCols; ++i)
+                {
+                    const int a = juce::jmax (0, i - 1), b = juce::jmin (skop::numCols - 1, i + 1);
+                    tmpMn[i] = 0.25f * srcMn[a] + 0.5f * srcMn[i] + 0.25f * srcMn[b];
+                    tmpMx[i] = 0.25f * srcMx[a] + 0.5f * srcMx[i] + 0.25f * srcMx[b];
+                }
+                std::copy (tmpMn, tmpMn + skop::numCols, smn[c]);
+                std::copy (tmpMx, tmpMx + skop::numCols, smx[c]);
+            }
+    }
+
+    std::vector<std::vector<Layer>> layoutRegions() const
+    {
+        switch (juce::roundToInt (pChan->load()))
+        {
+            case 0:  return { { { skop::L, cAccent } } };
+            case 1:  return { { { skop::R, cAccent.withAlpha (0.3f).interpolatedWith (juce::Colours::white, 0.12f) }, { skop::L, cAccent } } };
+            case 2:  return { { { skop::L, cAccent } }, { { skop::R, cAccent } } };
+            case 3:  return { { { skop::R, cAccent } } };
+            default: return { { { skop::M, cAccent } }, { { skop::S, cTeal } } };
+        }
+    }
+
+    std::vector<int> shownChannels() const
+    {
+        switch (juce::roundToInt (pChan->load()))
+        {
+            case 0:  return { skop::L };
+            case 1:
+            case 2:  return { skop::L, skop::R };
+            case 3:  return { skop::R };
+            default: return { skop::M, skop::S };
+        }
+    }
+
+    // fractions of the width and their labels; the last one is the end of the window
+    std::vector<std::pair<float, juce::String>> timeTicks (bool audio) const
+    {
+        std::vector<std::pair<float, juce::String>> t;
+        if (audio)
+        {
+            const double ms = SkopProcessor::audioMs[juce::jlimit (0, 5, juce::roundToInt (pAudio->load()))];
+            for (int k = 1; k <= 4; ++k)
+            {
+                const double v = ms * k / 4.0;
+                t.push_back ({ (float) k / 4.0f, (v == std::floor (v) ? juce::String ((int) v) : juce::String (v, 2)) + " ms" });
+            }
+        }
+        else
+        {
+            const double f = SkopProcessor::syncFractions[juce::jlimit (0, 4, juce::roundToInt (pSync->load()))];
+            if (f >= 2.0)
+            {
+                const int bars = (int) f;
+                for (int k = 1; k <= bars; ++k)
+                    t.push_back ({ (float) k / (float) bars, juce::String (k) + (k == bars ? " bars" : "") });
+            }
+            else
+            {
+                const int den = (int) std::lround (4.0 / f);
+                for (int k = 1; k <= 4; ++k)
+                    t.push_back ({ (float) k / 4.0f, juce::String (k) + "/" + juce::String (den) });
+            }
+        }
+        return t;
+    }
+
+    void fillWave (juce::Graphics& g, int c, juce::Colour colour, float cy, float half, float left, float right, float gain, bool linear) const
+    {
+        const float dx = (right - left) / (float) skop::numCols;
+        auto yOf = [&] (float v) { return cy - half * signedPos (v * gain, linear); };
+
+        // quadratic curve through the middle of each segment: smooth, but the peaks stay where they are
+        auto addEdge = [&] (juce::Path& path, const float* v, bool forward, bool first)
+        {
+            const int n = skop::numCols;
+            auto pt = [&] (int i) { return juce::Point<float> (left + dx * ((float) i + 0.5f), yOf (v[i])); };
+            auto at = [&] (int k) { return pt (forward ? k : n - 1 - k); };
+            if (first) path.startNewSubPath (at (0)); else path.lineTo (at (0));
+            for (int k = 1; k < n - 1; ++k)
+            {
+                const auto p = at (k), q = at (k + 1);
+                path.quadraticTo (p, (p + q) * 0.5f);
+            }
+            path.lineTo (at (n - 1));
+        };
+
+        juce::Path path;
+        addEdge (path, smx[c], true, true);
+        addEdge (path, smn[c], false, false);
+        path.closeSubPath();
+        g.setGradientFill (fadeGradient (colour, left, right));
+        g.fillPath (path);
+    }
+
+    void timerCallback() override { refresh(); }
+
+    SkopProcessor& proc;
+    std::atomic<float> *pMode, *pSync, *pAudio, *pChan, *pZoom, *pAuto, *pScale, *pFreeze;
+    float mn[skop::numChans][skop::numCols] {}, mx[skop::numChans][skop::numCols] {};
+    float smn[skop::numChans][skop::numCols] {}, smx[skop::numChans][skop::numCols] {};   // smoothed copies for drawing
+    int cursor = -1;
+    float autoGain = 1.0f, peakHold = 0.0f, holdLeft = 0.0f;
+};
+
+// ---------------------------------------------------------------------------
+
+// Row of outlined buttons, the chosen one lit in yellow (same look as Arkitekt's X1/X2/X4).
+class SegmentedChoice : public juce::Component
+{
+public:
+    SegmentedChoice (juce::RangedAudioParameter& p, juce::StringArray labelsIn)
+        : labels (std::move (labelsIn)), att (p, [this] (float v) { index = juce::roundToInt (v); repaint(); })
+    {
+        att.sendInitialUpdate();
+        setMouseCursor (juce::MouseCursor::PointingHandCursor);
+    }
+
+    void mouseDown (const juce::MouseEvent& e) override
+    {
+        const int i = juce::jlimit (0, labels.size() - 1, (int) ((float) e.x / (float) juce::jmax (1, getWidth()) * (float) labels.size()));
+        att.setValueAsCompleteGesture ((float) i);
+    }
+
+    void paint (juce::Graphics& g) override
+    {
+        const auto r = getLocalBounds().toFloat().reduced (0.5f);
+        const float gap = 6.0f;
+        const float w = (r.getWidth() - gap * (float) (labels.size() - 1)) / (float) labels.size();
+        for (int i = 0; i < labels.size(); ++i)
+        {
+            const auto seg = juce::Rectangle<float> (r.getX() + (w + gap) * (float) i, r.getY(), w, r.getHeight());
+            if (i == index) { g.setColour (cAccent); g.fillRoundedRectangle (seg, 4.0f); }
+            else            { g.setColour (cLineBtn); g.drawRoundedRectangle (seg, 4.0f, 1.0f); }
+            g.setColour (i == index ? juce::Colours::black : cText);
+            g.setFont (font (13.0f, true));
+            g.drawText (labels[i], seg.toNearestInt(), juce::Justification::centred);
+        }
+    }
+
+private:
+    juce::StringArray labels;
+    int index = 0;
+    juce::ParameterAttachment att;
+};
+
+// "< 1 Bar >": click the arrows (or use the wheel) to step, click the text for the full list.
+class StepChoice : public juce::Component
+{
+public:
+    explicit StepChoice (juce::RangedAudioParameter& p)
+        : labels (dynamic_cast<juce::AudioParameterChoice&> (p).choices),
+          att (p, [this] (float v) { index = juce::roundToInt (v); repaint(); })
+    {
+        att.sendInitialUpdate();
+        setMouseCursor (juce::MouseCursor::PointingHandCursor);
+    }
+
+    void mouseDown (const juce::MouseEvent& e) override
+    {
+        if (e.x < 28)                  step (-1);
+        else if (e.x > getWidth() - 28) step (1);
+        else
+        {
+            juce::PopupMenu m;
+            for (int i = 0; i < labels.size(); ++i)
+                m.addItem (i + 1, labels[i], true, i == index);
+            m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this),
+                             [this] (int r) { if (r > 0) att.setValueAsCompleteGesture ((float) (r - 1)); });
+        }
+    }
+
+    void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails& d) override
+    {
+        if (d.deltaY != 0.0f) step (d.deltaY > 0.0f ? 1 : -1);
+    }
+
+    void paint (juce::Graphics& g) override
+    {
+        const auto r = getLocalBounds().toFloat();
+        g.setColour (cLineBtn);
+        g.drawRoundedRectangle (r.reduced (0.5f), 4.0f, 1.0f);
+        g.setColour (cDim);
+        const float cy = r.getCentreY();
+        juce::Path a, b;
+        a.startNewSubPath (17.0f, cy - 4.0f); a.lineTo (12.0f, cy); a.lineTo (17.0f, cy + 4.0f);
+        b.startNewSubPath (r.getRight() - 17.0f, cy - 4.0f); b.lineTo (r.getRight() - 12.0f, cy); b.lineTo (r.getRight() - 17.0f, cy + 4.0f);
+        g.strokePath (a, juce::PathStrokeType (1.6f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        g.strokePath (b, juce::PathStrokeType (1.6f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        g.setColour (cText);
+        g.setFont (font (14.0f, true));
+        g.drawText (labels[juce::jlimit (0, labels.size() - 1, index)], r.toNearestInt(), juce::Justification::centred);
+    }
+
+private:
+    void step (int d)
+    {
+        att.setValueAsCompleteGesture ((float) juce::jlimit (0, labels.size() - 1, index + d));
+    }
+
+    juce::StringArray labels;
+    int index = 0;
+    juce::ParameterAttachment att;
+};
+
+// Magnifier + value: drag (or use the wheel) to zoom the picture, double-click for 0 dB.
+class ZoomBox : public juce::Component, private juce::Timer
+{
+public:
+    ZoomBox (juce::AudioProcessorValueTreeState& s, ScopeView& sv)
+        : scope (sv), att (*s.getParameter ("zoom"), [this] (float v) { value = v; repaint(); })
+    {
+        pAuto = s.getRawParameterValue ("autoZoom");
+        att.sendInitialUpdate();
+        setMouseCursor (juce::MouseCursor::UpDownResizeCursor);
+        startTimerHz (10);
+    }
+
+    // while Auto is on the zoom is not under manual control: the box ignores the mouse and just shows what Auto does
+    bool locked() const { return pAuto->load() > 0.5f; }
+
+    void mouseDown (const juce::MouseEvent&) override
+    {
+        if (locked()) return;
+        startValue = value; dragging = true; att.beginGesture();
+    }
+    void mouseDrag (const juce::MouseEvent& e) override
+    {
+        if (! dragging) return;
+        const float d = (float) (e.getDistanceFromDragStartX() - e.getDistanceFromDragStartY()) * 0.15f;
+        att.setValueAsPartOfGesture (juce::jlimit (0.0f, 36.0f, startValue + d));
+    }
+    void mouseUp (const juce::MouseEvent&) override { if (dragging) att.endGesture(); dragging = false; }
+    void mouseDoubleClick (const juce::MouseEvent&) override { if (! locked()) att.setValueAsCompleteGesture (0.0f); }
+    void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails& d) override
+    {
+        if (! locked())
+            att.setValueAsCompleteGesture (juce::jlimit (0.0f, 36.0f, value + (d.deltaY > 0.0f ? 1.0f : -1.0f)));
+    }
+    juce::MouseCursor getMouseCursor() override
+    {
+        return locked() ? juce::MouseCursor::NormalCursor : juce::MouseCursor::UpDownResizeCursor;
+    }
+
+    void paint (juce::Graphics& g) override
+    {
+        const auto r = getLocalBounds().toFloat();
+        const bool isAuto = pAuto->load() > 0.5f;
+        g.setColour (cLineBtn);
+        g.drawRoundedRectangle (r.reduced (0.5f), 4.0f, 1.0f);
+
+        const float cy = r.getCentreY();
+        g.setColour (cDim);
+        g.drawEllipse (12.0f, cy - 7.0f, 9.0f, 9.0f, 1.5f);
+        g.drawLine (20.0f, cy + 1.5f, 25.0f, cy + 6.0f, 1.6f);
+
+        g.setColour (isAuto ? cDim : cText);
+        g.setFont (font (14.0f, true));
+        const float db = isAuto ? scope.autoGainDb() : value;
+        g.drawText ((isAuto ? juce::String ("Auto ") : juce::String()) + juce::String (db, 1) + " dB",
+                    r.toNearestInt().withTrimmedLeft (30), juce::Justification::centredLeft);
+    }
+
+private:
+    void timerCallback() override
+    {
+        const bool a = pAuto->load() > 0.5f;
+        if (a || a != wasAuto) repaint();     // follows Auto's gain, and redraws once when Auto is switched
+        wasAuto = a;
+    }
+
+    bool wasAuto = false, dragging = false;
+    ScopeView& scope;
+    std::atomic<float>* pAuto = nullptr;
+    float value = 0.0f, startValue = 0.0f;
+    juce::ParameterAttachment att;
+};
+
+class LogoLink : public juce::Component
+{
+public:
+    LogoLink() { setMouseCursor (juce::MouseCursor::PointingHandCursor); }
+    void mouseUp (const juce::MouseEvent& e) override
+    {
+        if (e.mouseWasClicked() && contains (e.getPosition()))
+            juce::URL ("https://loopcult.com").launchInDefaultBrowser();
+    }
+};
+
+// ---------------------------------------------------------------------------
+
+SkopEditor::SkopEditor (SkopProcessor& p)
+    : AudioProcessorEditor (&p), proc (p), look (std::make_unique<SkopLook>())
+{
+    setLookAndFeel (look.get());
+    logo = juce::ImageCache::getFromMemory (BinaryData::logo_png, BinaryData::logo_pngSize);
+
+    scope = std::make_unique<ScopeView> (proc);
+    addAndMakeVisible (*scope);
+    logoLink = std::make_unique<LogoLink>();
+    addAndMakeVisible (*logoLink);
+
+    auto& st = proc.apvts;
+    stepSync  = std::make_unique<StepChoice> (*st.getParameter ("syncLen"));
+    stepAudio = std::make_unique<StepChoice> (*st.getParameter ("audioLen"));
+    addAndMakeVisible (*stepSync);
+    addAndMakeVisible (*stepAudio);
+    modeSel  = std::make_unique<SegmentedChoice> (*st.getParameter ("mode"), juce::StringArray { "Sync", "Audio" });
+    chanSel  = std::make_unique<SegmentedChoice> (*st.getParameter ("channels"), juce::StringArray { "Left", "Both", "Split", "Right", "M/S" });
+    scaleSel = std::make_unique<SegmentedChoice> (*st.getParameter ("scale"), juce::StringArray { "dB", "Lin" });
+    zoomBox  = std::make_unique<ZoomBox> (st, *scope);
+    addAndMakeVisible (*modeSel);
+    addAndMakeVisible (*chanSel);
+    addAndMakeVisible (*scaleSel);
+    addAndMakeVisible (*zoomBox);
+
+    autoBtn.setButtonText ("Auto");
+    freezeBtn.setButtonText ("Freeze");
+    autoBtn.setMouseCursor (juce::MouseCursor::PointingHandCursor);
+    freezeBtn.setMouseCursor (juce::MouseCursor::PointingHandCursor);
+    addAndMakeVisible (autoBtn);
+    addAndMakeVisible (freezeBtn);
+    autoAtt = std::make_unique<ButtonAtt> (st, "autoZoom", autoBtn);
+    freezeAtt = std::make_unique<ButtonAtt> (st, "freeze", freezeBtn);
+
+    // the window selector follows the mode: bars in Sync, milliseconds in Audio
+    modeAtt = std::make_unique<juce::ParameterAttachment> (*st.getParameter ("mode"), [this] (float v)
+    {
+        stepSync->setVisible (v < 0.5f);
+        stepAudio->setVisible (v >= 0.5f);
+    });
+    modeAtt->sendInitialUpdate();
+
+    const int startW = juce::jlimit (430, 1720, proc.editorWidth.load());   // read before resized() can overwrite it
+    setResizable (true, false);
+    corner = std::make_unique<juce::ResizableCornerComponent> (this, getConstrainer());
+    addAndMakeVisible (*corner);
+    setResizeLimits (430, 210, 1720, 840);
+    getConstrainer()->setFixedAspectRatio ((double) W / (double) H);
+    setSize (startW, juce::roundToInt ((float) startW * (float) H / (float) W));
+}
+
+SkopEditor::~SkopEditor()
+{
+    setLookAndFeel (nullptr);
+}
+
+void SkopEditor::refreshForTest() { scope->refresh(); }
+
+void SkopEditor::resized()
+{
+    if (corner != nullptr)
+        corner->setBounds (getWidth() - 12, getHeight() - 12, 12, 12);
+
+    const int margin = 8, barH = 30, barY = H - margin - barH;
+    scope->setBounds (margin, headerH + margin, W - 2 * margin, barY - 6 - (headerH + margin));
+
+    stepSync->setBounds (margin, barY, 132, barH);
+    stepAudio->setBounds (margin, barY, 132, barH);
+    modeSel->setBounds (148, barY, 104, barH);
+    zoomBox->setBounds (264, barY, 100, barH);
+    autoBtn.setBounds (372, barY, 52, barH);
+    chanSel->setBounds (436, barY, 250, barH);
+    scaleSel->setBounds (694, barY, 76, barH);
+    freezeBtn.setBounds (778, barY, 74, barH);
+    logoLink->setBounds (8, 3, 38, 32);
+
+    if (getWidth() > 0)
+        proc.editorWidth = getWidth();
+    const auto scaleT = juce::AffineTransform::scale ((float) getWidth() / (float) W);
+    for (auto* c : std::vector<juce::Component*> { scope.get(), stepSync.get(), stepAudio.get(), modeSel.get(), zoomBox.get(), &autoBtn,
+                                                  chanSel.get(), scaleSel.get(), &freezeBtn, logoLink.get() })
+        c->setTransform (scaleT);
+}
+
+void SkopEditor::paint (juce::Graphics& g)
+{
+    g.fillAll (cBg);
+    g.addTransform (juce::AffineTransform::scale ((float) getWidth() / (float) W));
+
+    g.setColour (cHeader);
+    g.fillRect (0, 0, W, headerH);
+    g.setColour (juce::Colours::black.withAlpha (0.45f));
+    g.fillRect (0, headerH, W, 2);
+
+    if (logo.isValid())
+    {
+        g.setColour (juce::Colours::white);
+        g.drawImage (logo, juce::Rectangle<float> (12.0f, 9.0f, 28.0f, 20.0f), juce::RectanglePlacement::centred, true);
+    }
+    g.setColour (cText);
+    g.setFont (font (19.0f, true));
+    g.drawText ("Skop", 48, 0, 200, headerH, juce::Justification::centredLeft);
+}

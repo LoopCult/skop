@@ -1,0 +1,10 @@
+build/
+dist/
+.DS_Store
+skin.png
+*.key
+*.p12
+*.cer
+*.pem
+out/
+stage/

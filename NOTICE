@@ -1,0 +1,24 @@
+Skop
+Copyright (C) 2026 Loop Cult
+
+Skop is free software released under the GNU Affero General Public
+License v3.0 (see LICENSE). The source code is available at
+https://github.com/LoopCult/skop
+
+Third-party components
+----------------------
+JUCE 8 - https://juce.com
+  Used under the terms of the AGPLv3. Copyright (C) Raw Material Software Limited.
+  VST3 is a trademark of Steinberg Media Technologies GmbH, registered in
+  Europe and other countries. The JUCE VST3 wrapper includes the VST3 SDK,
+  available under the MIT license (VST 3.8 and newer) or the GPLv3.
+
+Instrument Sans - https://github.com/Instrument/instrument-sans
+  Copyright 2022 The Instrument Sans Project Authors.
+  Licensed under the SIL Open Font License 1.1 (https://openfontlicense.org).
+
+Trademarks and artwork
+----------------------
+The "Loop Cult" name and logo (Resources/logo.png) are NOT covered by the AGPL.
+If you fork or redistribute a modified version, please remove the logo and
+use a different name.

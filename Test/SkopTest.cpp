@@ -1,0 +1,136 @@
+#include "../Source/PluginProcessor.h"
+#include "../Source/PluginEditor.h"
+#include <cstdio>
+
+static void setParam (SkopProcessor& p, const char* id, float real)
+{
+    auto* prm = p.apvts.getParameter (id);
+    prm->setValueNotifyingHost (prm->convertTo0to1 (real));
+}
+
+static void run (SkopProcessor& p, juce::AudioBuffer<float>& buf, int total, const std::function<float (long)>& gen)
+{
+    juce::MidiBuffer midi;
+    const int bs = buf.getNumSamples();
+    long t = 0;
+    for (int done = 0; done < total; done += bs)
+    {
+        for (int i = 0; i < bs; ++i, ++t) { buf.setSample (0, i, gen (t)); buf.setSample (1, i, gen (t)); }
+        p.processBlock (buf, midi);
+    }
+}
+
+static int fails = 0;
+static void check (bool ok, const char* what) { std::printf ("%s  %s\n", ok ? "ok  " : "FAIL", what); if (! ok) ++fails; }
+
+static int snapshot (const juce::File& file, int width)
+{
+    SkopProcessor p;
+    p.prepareToPlay (48000.0, 512);
+    juce::AudioBuffer<float> buf (2, 512);
+    // a bass hit every beat: decaying 55 Hz with a bit of harmonic drive
+    run (p, buf, 96000, [] (long t)
+    {
+        const double sec = (double) t / 48000.0, beat = std::fmod (sec, 0.5);
+        const double env = std::exp (-beat * 5.0);
+        const double x = std::sin (2.0 * juce::MathConstants<double>::pi * 55.0 * sec);
+        return (float) (0.9 * env * std::tanh (2.2 * x));
+    });
+    std::unique_ptr<juce::AudioProcessorEditor> ed (p.createEditor());
+    ed->setVisible (true);
+    if (width > 0) ed->setSize (width, juce::roundToInt ((float) width * 420.0f / 860.0f));
+    static_cast<SkopEditor*> (ed.get())->refreshForTest();
+    auto img = ed->createComponentSnapshot (ed->getLocalBounds(), true, 2.0f);
+    juce::FileOutputStream os (file);
+    os.setPosition (0); os.truncate();
+    const bool ok = os.openedOk() && juce::PNGImageFormat().writeImageToStream (img, os);
+    std::printf ("snapshot %s: %s (%d x %d)\n", file.getFullPathName().toRawUTF8(), ok ? "written" : "FAILED", img.getWidth(), img.getHeight());
+    ed.reset();
+    return ok ? 0 : 1;
+}
+
+int main (int argc, char** argv)
+{
+    juce::ScopedJuceInitialiser_GUI gui;
+    if (argc > 2 && juce::String (argv[1]) == "--snapshot")
+        return snapshot (juce::File (argv[2]), argc > 3 ? juce::String (argv[3]).getIntValue() : 0);
+
+    const double sr = 48000.0;
+    const int bs = 512;
+
+    // 1. the audio passes through untouched
+    {
+        SkopProcessor p; p.prepareToPlay (sr, bs);
+        juce::AudioBuffer<float> buf (2, bs); juce::MidiBuffer midi;
+        for (int i = 0; i < bs; ++i) { buf.setSample (0, i, 0.3f * std::sin ((float) i * 0.1f)); buf.setSample (1, i, -0.2f); }
+        auto copy = buf;
+        p.processBlock (buf, midi);
+        float diff = 0.0f;
+        for (int c = 0; c < 2; ++c) for (int i = 0; i < bs; ++i) diff = juce::jmax (diff, std::abs (buf.getSample (c, i) - copy.getSample (c, i)));
+        check (diff == 0.0f, "pass-through is bit exact");
+    }
+
+    // 2. Sync: 1 s of silence, then 1 s of constant 0.8, over a 1 bar window (2 s at 120 bpm)
+    {
+        SkopProcessor p; p.prepareToPlay (sr, bs);
+        juce::AudioBuffer<float> buf (2, bs);
+        run (p, buf, 96000, [] (long t) { return t < 48000 ? 0.0f : 0.8f; });
+        float firstHalf = 0.0f, secondMin = 1.0f;
+        for (int i = 10; i < 950; ++i) firstHalf = juce::jmax (firstHalf, std::abs (p.data.colMax[0][i].load()), std::abs (p.data.colMin[0][i].load()));
+        for (int i = 980; i < 1900; ++i) secondMin = juce::jmin (secondMin, p.data.colMax[0][i].load());
+        check (firstHalf < 0.001f, "sync: first half of the bar is silent");
+        check (secondMin > 0.75f, "sync: second half of the bar carries the signal");
+        check (std::abs (p.data.colMax[2][1500].load() - 0.8f) < 0.001f && std::abs (p.data.colMin[3][1500].load()) < 0.001f, "mid carries the signal, side is empty for mono");
+    }
+
+    // 3. Sync window length: a 4-bar window leaves the 1 s of signal in the first quarter of the first bar
+    {
+        SkopProcessor p; p.prepareToPlay (sr, bs);
+        setParam (p, "syncLen", 4);
+        juce::AudioBuffer<float> buf (2, bs);
+        run (p, buf, 192000, [] (long t) { return t < 48000 ? 0.5f : 0.0f; });   // window = 8 s, columns of ~4.2 ms
+        float a = p.data.colMax[0][100].load(), b = p.data.colMax[0][400].load();
+        check (a > 0.49f && b < 0.01f, "sync: 4 bars window maps time correctly");
+    }
+
+    // 4. Audio mode: a 100 Hz sine shows from a rising zero crossing, whatever the read position is
+    {
+        SkopProcessor p; p.prepareToPlay (sr, bs);
+        juce::AudioBuffer<float> buf (2, bs);
+        float phases[3];
+        for (int k = 0; k < 3; ++k)
+        {
+            run (p, buf, 48000 + k * 4096 + 777, [] (long t) { return 0.5f * (float) std::sin (2.0 * juce::MathConstants<double>::pi * 100.0 * (double) t / 48000.0); });
+            static float mn[skop::numChans][skop::numCols], mx[skop::numChans][skop::numCols];
+            skop::buildAudioColumns (p.data, 50.0, 2, mn, mx);
+            phases[k] = mx[0][2];
+            check (std::abs (mx[0][2]) < 0.12f && mx[0][2] > -0.01f, "audio: window starts at a rising zero crossing");
+            float peak = 0.0f; for (int i = 0; i < skop::numCols; ++i) peak = juce::jmax (peak, mx[0][i]);
+            check (std::abs (peak - 0.5f) < 0.01f, "audio: peak level is right");
+        }
+        check (std::abs (phases[0] - phases[1]) < 0.06f && std::abs (phases[1] - phases[2]) < 0.06f, "audio: picture stays put between frames");
+    }
+
+    // 5. the editor builds and draws in every mode
+    {
+        SkopProcessor p; p.prepareToPlay (sr, bs);
+        juce::AudioBuffer<float> buf (2, bs);
+        run (p, buf, 48000, [] (long t) { return 0.4f * (float) std::sin ((double) t * 0.05); });
+        std::unique_ptr<juce::AudioProcessorEditor> ed (p.createEditor());
+        ed->setVisible (true);
+        bool ok = true;
+        for (int mode = 0; mode < 2; ++mode)
+            for (int ch = 0; ch < 5; ++ch)
+                for (int sc = 0; sc < 2; ++sc)
+                {
+                    setParam (p, "mode", (float) mode); setParam (p, "channels", (float) ch); setParam (p, "scale", (float) sc);
+                    static_cast<SkopEditor*> (ed.get())->refreshForTest();
+                    auto img = ed->createComponentSnapshot (ed->getLocalBounds(), true, 1.0f);
+                    ok = ok && img.isValid();
+                }
+        check (ok, "editor renders in all modes, channel layouts and scales");
+    }
+
+    std::printf (fails == 0 ? "ALL OK\n" : "FAILURES: %d\n", fails);
+    return fails == 0 ? 0 : 1;
+}
