@@ -25,7 +25,7 @@ static void check (bool ok, const char* what) { std::printf ("%s  %s\n", ok ? "o
 
 static int snapshot (const juce::File& file, int width)
 {
-    SkopProcessor p;
+    auto pHeap = std::make_unique<SkopProcessor>(); auto& p = *pHeap;     // heap: the scope buffers are too big for the 1 MB Windows stack
     p.prepareToPlay (48000.0, 512);
     juce::AudioBuffer<float> buf (2, 512);
     // a bass hit every beat: decaying 55 Hz with a bit of harmonic drive
@@ -60,7 +60,7 @@ int main (int argc, char** argv)
 
     // 1. the audio passes through untouched
     {
-        SkopProcessor p; p.prepareToPlay (sr, bs);
+        auto pHeap = std::make_unique<SkopProcessor>(); auto& p = *pHeap; p.prepareToPlay (sr, bs);
         juce::AudioBuffer<float> buf (2, bs); juce::MidiBuffer midi;
         for (int i = 0; i < bs; ++i) { buf.setSample (0, i, 0.3f * std::sin ((float) i * 0.1f)); buf.setSample (1, i, -0.2f); }
         auto copy = buf;
@@ -72,7 +72,7 @@ int main (int argc, char** argv)
 
     // 2. Sync: 1 s of silence, then 1 s of constant 0.8, over a 1 bar window (2 s at 120 bpm)
     {
-        SkopProcessor p; p.prepareToPlay (sr, bs);
+        auto pHeap = std::make_unique<SkopProcessor>(); auto& p = *pHeap; p.prepareToPlay (sr, bs);
         juce::AudioBuffer<float> buf (2, bs);
         run (p, buf, 96000, [] (long t) { return t < 48000 ? 0.0f : 0.8f; });
         float firstHalf = 0.0f, secondMin = 1.0f;
@@ -85,7 +85,7 @@ int main (int argc, char** argv)
 
     // 3. Sync window length: a 4-bar window leaves the 1 s of signal in the first quarter of the first bar
     {
-        SkopProcessor p; p.prepareToPlay (sr, bs);
+        auto pHeap = std::make_unique<SkopProcessor>(); auto& p = *pHeap; p.prepareToPlay (sr, bs);
         setParam (p, "syncLen", 4);
         juce::AudioBuffer<float> buf (2, bs);
         run (p, buf, 192000, [] (long t) { return t < 48000 ? 0.5f : 0.0f; });   // window = 8 s, columns of ~4.2 ms
@@ -95,7 +95,7 @@ int main (int argc, char** argv)
 
     // 4. Audio mode: a 100 Hz sine shows from a rising zero crossing, whatever the read position is
     {
-        SkopProcessor p; p.prepareToPlay (sr, bs);
+        auto pHeap = std::make_unique<SkopProcessor>(); auto& p = *pHeap; p.prepareToPlay (sr, bs);
         juce::AudioBuffer<float> buf (2, bs);
         float phases[3];
         for (int k = 0; k < 3; ++k)
@@ -113,7 +113,7 @@ int main (int argc, char** argv)
 
     // 5. the editor builds and draws in every mode
     {
-        SkopProcessor p; p.prepareToPlay (sr, bs);
+        auto pHeap = std::make_unique<SkopProcessor>(); auto& p = *pHeap; p.prepareToPlay (sr, bs);
         juce::AudioBuffer<float> buf (2, bs);
         run (p, buf, 48000, [] (long t) { return 0.4f * (float) std::sin ((double) t * 0.05); });
         std::unique_ptr<juce::AudioProcessorEditor> ed (p.createEditor());
