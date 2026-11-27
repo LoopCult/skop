@@ -37,19 +37,20 @@ float interpolate (const float* xs, const float* ys, int n, float x)
 
 float toDb (float amp) { return 20.0f * std::log10 (juce::jmax (amp, 1.0e-6f)); }
 
-// Amplitude axis (same curve as the Arkitekt scope): 0 at the centre line, 1 at the outer edge (0 dBFS).
-float scopePos (float amp)
+// Amplitude axis (same curve as the Arkitekt scope): 0 at the centre line, 1 at the outer edge. The edge is 0 dBFS
+// plus the headroom `hr` (0, 3 ... 12 dB), so peaks above full scale can be shown.
+float scopePos (float amp, float hr)
 {
-    static const float db[]  = { -60.0f, -36.0f, -24.0f, -18.0f, -12.0f, -6.0f, 0.0f };
-    static const float pos[] = { 0.0f, 0.07f, 0.12f, 0.167f, 0.34f, 0.594f, 1.0f };
-    return interpolate (db, pos, 7, toDb (amp));
+    static const float db[]  = { -60.0f, -36.0f, -24.0f, -18.0f, -12.0f, -6.0f, 0.0f, 3.0f, 6.0f, 9.0f, 12.0f };
+    static const float pos[] = { 0.0f, 0.07f, 0.12f, 0.167f, 0.34f, 0.594f, 1.0f, 1.2f, 1.4f, 1.6f, 1.8f };
+    return juce::jmin (1.0f, interpolate (db, pos, 11, toDb (amp)) / interpolate (db, pos, 11, hr));
 }
 
 // Signed position of a sample value on the chosen axis, -1..1.
-float signedPos (float v, bool linear)
+float signedPos (float v, bool linear, float hr)
 {
-    if (linear) return juce::jlimit (-1.0f, 1.0f, v);
-    return v < 0.0f ? -scopePos (-v) : scopePos (v);
+    if (linear) return juce::jlimit (-1.0f, 1.0f, v / std::pow (10.0f, hr / 20.0f));
+    return v < 0.0f ? -scopePos (-v, hr) : scopePos (v, hr);
 }
 }
 
@@ -108,6 +109,7 @@ public:
         pAuto = proc.apvts.getRawParameterValue ("autoZoom");
         pScale = proc.apvts.getRawParameterValue ("scale");
         pFreeze = proc.apvts.getRawParameterValue ("freeze");
+        pHead = proc.apvts.getRawParameterValue ("headroom");
         startTimerHz (30);
     }
 
@@ -120,8 +122,8 @@ public:
             const int ch = juce::roundToInt (pChan->load());
             if (pMode->load() > 0.5f)
             {
-                const int ai = juce::jlimit (0, 5, juce::roundToInt (pAudio->load()));
-                skop::buildAudioColumns (proc.data, SkopProcessor::audioMs[ai], ch == 0 ? 0 : ch == 3 ? 1 : 2, mn, mx);
+                const int ai = juce::roundToInt (pAudio->load());
+                skop::buildAudioColumns (proc.data, proc.audioWindowMs (ai), ch == 0 ? 0 : ch == 3 ? 1 : 2, mn, mx);
                 cursor = -1;
             }
             else
@@ -144,7 +146,7 @@ public:
                 peak = juce::jmax (peak, std::abs (mn[c][i]), std::abs (mx[c][i]));
         if (peak >= peakHold) { peakHold = peak; holdLeft = 3.0f; }
         else if ((holdLeft -= 1.0f / 30.0f) <= 0.0f) peakHold = juce::jmax (peak, peakHold * 0.9965f);
-        const float target = peakHold < 0.003f ? 1.0f : juce::jlimit (1.0f, 63.0f, 0.9f / peakHold);   // no boosting of the noise floor
+        const float target = peakHold < 0.003f ? 1.0f : juce::jlimit (1.0f, 63.0f, 0.9f * std::pow (10.0f, 3.0f * (float) headIndex() / 20.0f) / peakHold);   // no boosting of the noise floor
         autoGain += (target - autoGain) * (target < autoGain ? 0.25f : 0.04f);
         smoothColumns();
         repaint();
@@ -157,6 +159,8 @@ public:
         g.fillRoundedRectangle (b, 4.0f);
 
         const bool linear = pScale->load() > 0.5f;
+        const float hr = 3.0f * (float) headIndex();
+        const float ampMax = std::pow (10.0f, hr / 20.0f);
         const float gain = pAuto->load() > 0.5f ? autoGain : std::pow (10.0f, pZoom->load() / 20.0f);
         const auto regions = layoutRegions();
         const float left = 40.0f, right = b.getWidth() - 8.0f, top = 24.0f, bottom = b.getHeight() - 6.0f;
@@ -187,13 +191,13 @@ public:
             // amplitude grid: labels show the true level, so they move when the picture is zoomed
             g.setFont (font (11.0f));
             float lastY = -100.0f;
-            const std::vector<float> levels = linear ? std::vector<float> { 1.0f, 0.5f, 0.25f }
-                                                     : std::vector<float> { 0.0f, -6.0f, -12.0f, -18.0f, -24.0f, -36.0f, -48.0f };
+            const std::vector<float> levels = linear ? std::vector<float> { 4.0f, 2.0f, 1.0f, 0.5f, 0.25f }
+                                                     : std::vector<float> { 12.0f, 9.0f, 6.0f, 3.0f, 0.0f, -6.0f, -12.0f, -18.0f, -24.0f, -36.0f, -48.0f };
             for (float lv : levels)
             {
                 const float amp = linear ? lv : std::pow (10.0f, lv / 20.0f);
-                if (amp * gain > 1.0001f) continue;
-                const float off = half * std::abs (signedPos (amp * gain, linear));
+                if (amp * gain > ampMax * 1.0001f) continue;
+                const float off = half * std::abs (signedPos (amp * gain, linear, hr));
                 if (off < 6.0f || std::abs (off - lastY) < 15.0f) continue;
                 lastY = off;
                 for (int s = -1; s <= 1; s += 2)
@@ -202,7 +206,7 @@ public:
                     g.setColour (juce::Colour (0xff1f1f20));
                     g.drawHorizontalLine ((int) y, left, right);
                     g.setColour (cDim);
-                    g.drawText (linear ? juce::String (lv, 2) : (lv == 0.0f ? juce::String ("0") : juce::String ((int) lv)),
+                    g.drawText (linear ? juce::String (lv, 2) : (lv == 0.0f ? juce::String ("0") : lv > 0.0f ? "+" + juce::String ((int) lv) : juce::String ((int) lv)),
                                 0, (int) y - 7, 36, 14, juce::Justification::centredRight);
                 }
             }
@@ -216,6 +220,44 @@ public:
             g.fillRect (left, (float) (int) cy, right - left, 1.0f);
         }
 
+        drawHeadButtons (g);
+    }
+
+    // headroom buttons: "+" at the top, "-" at the bottom, 3 dB per click, up to +12 dB above full scale
+    juce::Rectangle<float> plusRect() const  { return { 3.0f, 3.0f, 17.0f, 15.0f }; }
+    juce::Rectangle<float> minusRect() const { return { 3.0f, (float) getHeight() - 23.0f, 17.0f, 15.0f }; }
+    int headIndex() const { return juce::jlimit (0, 4, juce::roundToInt (pHead->load())); }
+    void stepHead (int d)
+    {
+        const int n = juce::jlimit (0, 4, headIndex() + d);
+        if (auto* p = proc.apvts.getParameter ("headroom"))
+        {
+            p->beginChangeGesture();
+            p->setValueNotifyingHost (p->convertTo0to1 ((float) n));
+            p->endChangeGesture();
+        }
+    }
+    void mouseDown (const juce::MouseEvent& e) override
+    {
+        if (plusRect().expanded (3.0f).contains (e.position))       stepHead (1);
+        else if (minusRect().expanded (3.0f).contains (e.position)) stepHead (-1);
+
+    }
+    void drawHeadButtons (juce::Graphics& g) const
+    {
+        const int hi = headIndex();
+        for (int k = 0; k < 2; ++k)
+        {
+            const bool plus = k == 0;
+            const auto r = plus ? plusRect() : minusRect();
+            const bool enabled = plus ? hi < 4 : hi > 0;
+            g.setColour (juce::Colour (0xff4a4a4a).withAlpha (enabled ? 1.0f : 0.35f));
+            g.drawRoundedRectangle (r.reduced (0.5f), 3.0f, 1.0f);
+            g.setColour (cDim.withAlpha (enabled ? 1.0f : 0.4f));
+            const auto c = r.getCentre();
+            g.fillRect (c.x - 4.0f, c.y - 0.5f, 8.0f, 1.0f);
+            if (plus) g.fillRect (c.x - 0.5f, c.y - 4.0f, 1.0f, 8.0f);
+        }
     }
 
 private:
@@ -284,7 +326,10 @@ private:
         std::vector<std::pair<float, juce::String>> t;
         if (audio)
         {
-            const double ms = SkopProcessor::audioMs[juce::jlimit (0, 5, juce::roundToInt (pAudio->load()))];
+            const int ai = juce::jlimit (0, SkopProcessor::numAudioChoices - 1, juce::roundToInt (pAudio->load()));
+            if (ai >= SkopProcessor::firstBarChoice)
+                return barTicks (SkopProcessor::syncFractions[ai - SkopProcessor::firstBarChoice]);
+            const double ms = SkopProcessor::audioMs[ai];
             for (int k = 1; k <= 4; ++k)
             {
                 const double v = ms * k / 4.0;
@@ -293,19 +338,25 @@ private:
         }
         else
         {
-            const double f = SkopProcessor::syncFractions[juce::jlimit (0, 4, juce::roundToInt (pSync->load()))];
-            if (f >= 2.0)
-            {
-                const int bars = (int) f;
-                for (int k = 1; k <= bars; ++k)
-                    t.push_back ({ (float) k / (float) bars, juce::String (k) + (k == bars ? " bars" : "") });
-            }
-            else
-            {
-                const int den = (int) std::lround (4.0 / f);
-                for (int k = 1; k <= 4; ++k)
-                    t.push_back ({ (float) k / 4.0f, juce::String (k) + "/" + juce::String (den) });
-            }
+            return barTicks (SkopProcessor::syncFractions[juce::jlimit (0, 4, juce::roundToInt (pSync->load()))]);
+        }
+        return t;
+    }
+
+    static std::vector<std::pair<float, juce::String>> barTicks (double f)
+    {
+        std::vector<std::pair<float, juce::String>> t;
+        if (f >= 2.0)
+        {
+            const int bars = (int) f;
+            for (int k = 1; k <= bars; ++k)
+                t.push_back ({ (float) k / (float) bars, juce::String (k) + (k == bars ? " bars" : "") });
+        }
+        else
+        {
+            const int den = (int) std::lround (4.0 / f);
+            for (int k = 1; k <= 4; ++k)
+                t.push_back ({ (float) k / 4.0f, juce::String (k) + "/" + juce::String (den) });
         }
         return t;
     }
@@ -313,7 +364,7 @@ private:
     void fillWave (juce::Graphics& g, int c, juce::Colour colour, float cy, float half, float left, float right, float gain, bool linear) const
     {
         const float dx = (right - left) / (float) skop::numCols;
-        auto yOf = [&] (float v) { return cy - half * signedPos (v * gain, linear); };
+        auto yOf = [&] (float v) { return cy - half * signedPos (v * gain, linear, 3.0f * (float) headIndex()); };
 
         // quadratic curve through the middle of each segment: smooth, but the peaks stay where they are
         auto addEdge = [&] (juce::Path& path, const float* v, bool forward, bool first)
@@ -341,7 +392,7 @@ private:
     void timerCallback() override { refresh(); }
 
     SkopProcessor& proc;
-    std::atomic<float> *pMode, *pSync, *pAudio, *pChan, *pZoom, *pAuto, *pScale, *pFreeze;
+    std::atomic<float> *pMode, *pSync, *pAudio, *pChan, *pZoom, *pAuto, *pScale, *pFreeze, *pHead;
     float mn[skop::numChans][skop::numCols] {}, mx[skop::numChans][skop::numCols] {};
     float smn[skop::numChans][skop::numCols] {}, smx[skop::numChans][skop::numCols] {};   // smoothed copies for drawing
     int cursor = -1;

@@ -36,6 +36,8 @@ static int snapshot (const juce::File& file, int width)
         const double x = std::sin (2.0 * juce::MathConstants<double>::pi * 55.0 * sec);
         return (float) (0.9 * env * std::tanh (2.2 * x));
     });
+    if (auto* h = std::getenv ("HEAD")) setParam (p, "headroom", (float) std::atoi (h));
+    if (auto* z = std::getenv ("ZOOM")) setParam (p, "zoom", (float) std::atof (z));
     std::unique_ptr<juce::AudioProcessorEditor> ed (p.createEditor());
     ed->setVisible (true);
     if (width > 0) ed->setSize (width, juce::roundToInt ((float) width * 420.0f / 860.0f));
@@ -109,6 +111,20 @@ int main (int argc, char** argv)
             check (std::abs (peak - 0.5f) < 0.01f, "audio: peak level is right");
         }
         check (std::abs (phases[0] - phases[1]) < 0.06f && std::abs (phases[1] - phases[2]) < 0.06f, "audio: picture stays put between frames");
+    }
+
+    // 4b. Audio mode with bar windows: 1 Bar at 120 bpm = 2000 ms, default choice, 4 Bars = 8000 ms
+    {
+        auto pHeap = std::make_unique<SkopProcessor>(); auto& p = *pHeap; p.prepareToPlay (sr, bs);
+        juce::AudioBuffer<float> buf (2, bs);
+        run (p, buf, 48000 * 12, [] (long t) { return t % 96000 < 4800 ? 0.6f : 0.0f; });   // 100 ms pulse every 2 s
+        check (std::abs (p.audioWindowMs (8) - 2000.0) < 1.0 && std::abs (p.audioWindowMs (10) - 8000.0) < 1.0, "audio: bar windows follow tempo");
+        check (std::abs (p.apvts.getRawParameterValue ("audioLen")->load() - 8.0f) < 0.01f, "audio: default window is 1 bar");
+        static float mn[skop::numChans][skop::numCols], mx[skop::numChans][skop::numCols];
+        skop::buildAudioColumns (p.data, p.audioWindowMs (10), 2, mn, mx);
+        int pulses = 0; bool prev = false;
+        for (int i = 0; i < skop::numCols; ++i) { const bool on = mx[0][i] > 0.5f; if (on && !prev) ++pulses; prev = on; }
+        check (pulses >= 3 && pulses <= 5, "audio: 4 bars window shows the pulses of 8 s");
     }
 
     // 5. the editor builds and draws in every mode

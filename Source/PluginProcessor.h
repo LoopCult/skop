@@ -33,9 +33,21 @@ public:
     static constexpr double syncFractions[5] = { 0.25, 0.5, 1.0, 2.0, 4.0 };   // of a bar
     static constexpr double audioMs[6] = { 5.0, 10.0, 20.0, 50.0, 100.0, 200.0 };
 
+    // Audio window: 6 times in milliseconds, then the same bar lengths as in Sync (they follow the host tempo)
+    static constexpr int numAudioChoices = 11;
+    static constexpr int firstBarChoice = 6;
+    double audioWindowMs (int idx) const
+    {
+        idx = juce::jlimit (0, numAudioChoices - 1, idx);
+        if (idx < firstBarChoice) return audioMs[idx];
+        const double q = syncFractions[idx - firstBarChoice] * barQuarters.load (std::memory_order_relaxed);
+        return q * 60000.0 / juce::jmax (20.0, hostBpm.load (std::memory_order_relaxed));
+    }
+
     juce::AudioProcessorValueTreeState apvts;
     skop::ScopeData data;
     std::atomic<double> barQuarters { 4.0 };      // length of the host's bar, in quarter notes (for the axis labels)
+    std::atomic<double> hostBpm { 120.0 };
     std::atomic<int> editorWidth { 860 };
 
 private:

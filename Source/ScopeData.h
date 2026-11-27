@@ -9,7 +9,7 @@
 namespace skop
 {
 constexpr int numCols = 1920;          // columns of the picture, independent of the window size
-constexpr int ringSize = 1 << 18;      // raw samples kept for the Audio mode (~5 s at 48 kHz)
+constexpr int ringSize = 1 << 20;      // raw samples kept for the Audio mode (~22 s at 48 kHz)
 constexpr uint32_t ringMask = (uint32_t) ringSize - 1u;
 
 enum Chan { L = 0, R, M, S, numChans };
@@ -42,7 +42,7 @@ struct ScopeData
 inline void buildAudioColumns (const ScopeData& d, double ms, int trigChan, float (*mn)[numCols], float (*mx)[numCols])
 {
     const double sr = d.sampleRate.load (std::memory_order_relaxed);
-    const int64_t Wn = (int64_t) juce::jmax (64.0, ms * 0.001 * sr);
+    const int64_t Wn = (int64_t) juce::jlimit (64.0, (double) (ringSize / 2 - 256), ms * 0.001 * sr);
     const int64_t end = (int64_t) d.ringWrite.load (std::memory_order_acquire) - 64;   // stay clear of the write head
 
     auto sampleAt = [&] (int ch, int64_t i) { return d.ring[ch][(uint32_t) i & ringMask].load (std::memory_order_relaxed); };
@@ -55,10 +55,11 @@ inline void buildAudioColumns (const ScopeData& d, double ms, int trigChan, floa
     // look for the trigger in the second window from the end, so that a whole window follows it
     int64_t start = end - Wn;
     float peak = 0.0f;
-    for (int64_t i = end - 2 * Wn; i < end; i += 2)
+    for (int64_t i = end - 2 * Wn; Wn <= (int64_t) (sr * 0.5) && i < end; i += 2)
         peak = juce::jmax (peak, std::abs (trig (i)));
     const float thr = juce::jmax (1.0e-4f, 0.05f * peak);
-    for (int64_t i = end - Wn; i > end - 2 * Wn; --i)
+    // long windows (bars) simply scroll: no trigger, and the loop below would be wasted work
+    for (int64_t i = end - Wn; Wn <= (int64_t) (sr * 0.5) && i > end - 2 * Wn; --i)
     {
         if (trig (i - 1) < 0.0f && trig (i) >= 0.0f)
         {

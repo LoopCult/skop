@@ -10,12 +10,13 @@ juce::AudioProcessorValueTreeState::ParameterLayout SkopProcessor::createLayout(
     AudioProcessorValueTreeState::ParameterLayout l;
     l.add (std::make_unique<AudioParameterChoice> (ParameterID { "mode", 1 }, "Mode", StringArray { "Sync", "Audio" }, 0));
     l.add (std::make_unique<AudioParameterChoice> (ParameterID { "syncLen", 1 }, "Sync window", StringArray { "1/4", "1/2", "1 Bar", "2 Bars", "4 Bars" }, 2));
-    l.add (std::make_unique<AudioParameterChoice> (ParameterID { "audioLen", 1 }, "Audio window", StringArray { "5 ms", "10 ms", "20 ms", "50 ms", "100 ms", "200 ms" }, 2));
+    l.add (std::make_unique<AudioParameterChoice> (ParameterID { "audioLen", 1 }, "Audio window", StringArray { "5 ms", "10 ms", "20 ms", "50 ms", "100 ms", "200 ms", "1/4", "1/2", "1 Bar", "2 Bars", "4 Bars" }, 8));
     l.add (std::make_unique<AudioParameterChoice> (ParameterID { "channels", 1 }, "Channels", StringArray { "Left", "Both", "Split", "Right", "M/S" }, 1));
     l.add (std::make_unique<AudioParameterFloat> (ParameterID { "zoom", 1 }, "Zoom", NormalisableRange<float> (0.0f, 36.0f, 0.1f), 0.0f,
                                                   AudioParameterFloatAttributes().withLabel ("dB")));
     l.add (std::make_unique<AudioParameterBool> (ParameterID { "autoZoom", 1 }, "Auto zoom", false));
     l.add (std::make_unique<AudioParameterChoice> (ParameterID { "scale", 1 }, "Scale", StringArray { "dB", "Lin" }, 0));
+    l.add (std::make_unique<AudioParameterChoice> (ParameterID { "headroom", 1 }, "Headroom", StringArray { "0 dB", "+3 dB", "+6 dB", "+9 dB", "+12 dB" }, 0));
     l.add (std::make_unique<AudioParameterBool> (ParameterID { "freeze", 1 }, "Freeze", false));
     return l;
 }
@@ -65,6 +66,7 @@ void SkopProcessor::processBlock (juce::AudioBuffer<float>& buf, juce::MidiBuffe
                 if (auto p = pos->getPpqPosition()) { ppq = *p; havePpq = true; }
         }
     barQuarters.store (barQ, std::memory_order_relaxed);
+    hostBpm.store (bpm, std::memory_order_relaxed);
 
     const double q0 = havePpq ? ppq : freeQ;        // stopped: the picture keeps running on its own clock
     const double qInc = bpm / (60.0 * sr);
