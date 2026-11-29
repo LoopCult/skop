@@ -34,9 +34,13 @@ static int snapshot (const juce::File& file, int width)
         const double sec = (double) t / 48000.0, beat = std::fmod (sec, 0.5);
         const double env = std::exp (-beat * 5.0);
         const double x = std::sin (2.0 * juce::MathConstants<double>::pi * 55.0 * sec);
+        if (std::getenv ("SWEEP")) { const double ph = 2.0 * juce::MathConstants<double>::pi * (55.0 * beat + (250.0 / 25.0) * (1.0 - std::exp (-25.0 * beat))); return (float) juce::jlimit (-0.8, 0.8, 4.0 * env * std::sin (ph)); }
+        if (std::getenv ("CLIP")) return (float) juce::jlimit (-0.8, 0.8, 4.0 * env * x);   // hard-clipped kick
         return (float) (0.9 * env * std::tanh (2.2 * x));
     });
     if (auto* h = std::getenv ("HEAD")) setParam (p, "headroom", (float) std::atoi (h));
+    if (auto* au = std::getenv ("AUDIO")) { setParam (p, "mode", 1.0f); setParam (p, "audioLen", (float) std::atoi (au)); }
+    if (auto* sy = std::getenv ("SYNC")) setParam (p, "syncLen", (float) std::atoi (sy));
     if (auto* z = std::getenv ("ZOOM")) setParam (p, "zoom", (float) std::atof (z));
     std::unique_ptr<juce::AudioProcessorEditor> ed (p.createEditor());
     ed->setVisible (true);
@@ -124,7 +128,27 @@ int main (int argc, char** argv)
         skop::buildAudioColumns (p.data, p.audioWindowMs (10), 2, mn, mx);
         int pulses = 0; bool prev = false;
         for (int i = 0; i < skop::numCols; ++i) { const bool on = mx[0][i] > 0.5f; if (on && !prev) ++pulses; prev = on; }
-        check (pulses >= 3 && pulses <= 5, "audio: 4 bars window shows the pulses of 8 s");
+        check (pulses >= 1, "audio: 4 bars window starts at the latest pulse");
+    }
+
+    // 4d. Audio mode, short window, no host timeline: a hit every 0.5 s always shows at the left edge, wherever we read
+    {
+        auto pHeap = std::make_unique<SkopProcessor>(); auto& p = *pHeap; p.prepareToPlay (sr, bs);
+        juce::AudioBuffer<float> buf (2, bs);
+        static float mn[skop::numChans][skop::numCols], mx[skop::numChans][skop::numCols];
+        int ok = 0, n = 0;
+        for (int k = 0; k < 6; ++k)
+        {
+            run (p, buf, 48000 + k * 5120 + 300, [] (long t)
+            {
+                const double ph = std::fmod ((double) t / 48000.0, 0.5);
+                return (float) (0.8 * std::exp (-ph * 20.0) * std::sin (2.0 * juce::MathConstants<double>::pi * 60.0 * ph));
+            });
+            skop::buildAudioColumns (p.data, 100.0, 2, mn, mx);
+            ++n;
+            if (mx[0][3] > 0.05f || mn[0][3] < -0.05f) ++ok;
+        }
+        check (ok == n, "audio: 100 ms window holds the latest hit at the left edge");
     }
 
     // 5. the editor builds and draws in every mode

@@ -27,6 +27,7 @@ struct ScopeData
 
     std::atomic<double> sampleRate { 48000.0 };
 
+
     ScopeData()
     {
         for (int c = 0; c < numChans; ++c)
@@ -39,7 +40,7 @@ struct ScopeData
 // Cut `ms` milliseconds out of the ring, starting at a rising zero crossing of the trigger channel,
 // and reduce them to numCols min/max pairs per channel (L, R, M = (L+R)/2, S = (L-R)/2).
 // trigChan: 0 = left, 1 = right, anything else = mono sum.
-inline void buildAudioColumns (const ScopeData& d, double ms, int trigChan, float (*mn)[numCols], float (*mx)[numCols])
+inline void buildAudioColumns (const ScopeData& d, double ms, int trigChan, float (*mn)[numCols], float (*mx)[numCols], double = 0.0)
 {
     const double sr = d.sampleRate.load (std::memory_order_relaxed);
     const int64_t Wn = (int64_t) juce::jlimit (64.0, (double) (ringSize / 2 - 256), ms * 0.001 * sr);
@@ -69,6 +70,29 @@ inline void buildAudioColumns (const ScopeData& d, double ms, int trigChan, floa
         }
     }
 
+    // Like ShaperBox: the picture is re-triggered by every hit. The window starts at the onset of the latest hit
+    // (a cluster of loud samples after a quiet gap) and fills with what is playing; the part that has not been played
+    // yet stays flat. It holds still until the next hit. Sustained sound without gaps falls back to the zero crossing.
+    {
+        const int64_t gap = (int64_t) (sr * 0.012), pre = (int64_t) (sr * 0.0005);
+        const int64_t hi = end, lo = juce::jmax (end - (int64_t) (sr * 4.0), end - (int64_t) ringSize / 2 + 1);
+        float pk = 0.0f;
+        for (int64_t i = juce::jmax (lo, end - (int64_t) (sr * 2.0)); i < end; i += 4) pk = juce::jmax (pk, std::abs (trig (i)));
+        const float loud = juce::jmax (2.0e-3f, 0.25f * pk);
+        int64_t i = hi, last = -1;
+        while (i > lo && std::abs (trig (i)) < loud) --i;                  // back to the latest loud sample
+        if (i > lo)
+        {
+            last = i;
+            for (; i > lo; --i)
+            {
+                if (std::abs (trig (i)) >= loud) last = i;
+                else if (last - i > gap) break;                              // quiet for longer than the gap: `last` is the onset
+            }
+            if (last - i > gap && last - pre > lo) start = last - pre;
+        }
+    }
+
     auto value = [&] (int c, double pos)
     {
         const auto i0 = (int64_t) std::floor (pos);
@@ -78,7 +102,7 @@ inline void buildAudioColumns (const ScopeData& d, double ms, int trigChan, floa
             const float l = sampleAt (0, i), r = sampleAt (1, i);
             return c == L ? l : c == R ? r : c == M ? 0.5f * (l + r) : 0.5f * (l - r);
         };
-        return at (i0) + f * (at (i0 + 1) - at (i0));
+        return i0 + 1 > end ? 0.0f : at (i0) + f * (at (i0 + 1) - at (i0));   // not played yet: flat
     };
 
     for (int j = 0; j < numCols; ++j)

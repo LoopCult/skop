@@ -123,7 +123,8 @@ public:
             if (pMode->load() > 0.5f)
             {
                 const int ai = juce::roundToInt (pAudio->load());
-                skop::buildAudioColumns (proc.data, proc.audioWindowMs (ai), ch == 0 ? 0 : ch == 3 ? 1 : 2, mn, mx);
+                skop::buildAudioColumns (proc.data, proc.audioWindowMs (ai), ch == 0 ? 0 : ch == 3 ? 1 : 2, mn, mx,
+                                         ai >= SkopProcessor::firstBarChoice ? SkopProcessor::syncFractions[ai - SkopProcessor::firstBarChoice] * proc.barQuarters.load() : 0.0);
                 cursor = -1;
             }
             else
@@ -277,23 +278,14 @@ private:
     }
 
     // light [1 2 1] smoothing of the envelope, so the outline is calmer
+    // Drawing copy of the columns. No smoothing: a blur lowers narrow peaks, and a clipped wave would stop looking clipped.
     void smoothColumns()
     {
         for (int c = 0; c < skop::numChans; ++c)
-            for (int pass = 0; pass < 2; ++pass)
-            {
-                const float* srcMn = pass == 0 ? mn[c] : smn[c];
-                const float* srcMx = pass == 0 ? mx[c] : smx[c];
-                float tmpMn[skop::numCols], tmpMx[skop::numCols];
-                for (int i = 0; i < skop::numCols; ++i)
-                {
-                    const int a = juce::jmax (0, i - 1), b = juce::jmin (skop::numCols - 1, i + 1);
-                    tmpMn[i] = 0.25f * srcMn[a] + 0.5f * srcMn[i] + 0.25f * srcMn[b];
-                    tmpMx[i] = 0.25f * srcMx[a] + 0.5f * srcMx[i] + 0.25f * srcMx[b];
-                }
-                std::copy (tmpMn, tmpMn + skop::numCols, smn[c]);
-                std::copy (tmpMx, tmpMx + skop::numCols, smx[c]);
-            }
+        {
+            std::copy (mn[c], mn[c] + skop::numCols, smn[c]);
+            std::copy (mx[c], mx[c] + skop::numCols, smx[c]);
+        }
     }
 
     std::vector<std::vector<Layer>> layoutRegions() const
@@ -363,27 +355,35 @@ private:
 
     void fillWave (juce::Graphics& g, int c, juce::Colour colour, float cy, float half, float left, float right, float gain, bool linear) const
     {
-        const float dx = (right - left) / (float) skop::numCols;
+        // One min/max pair per half pixel (peaks are kept exactly, like a DAW waveform), so flat clipped tops stay flat.
+        const int n = juce::jlimit (64, skop::numCols, (int) std::ceil ((right - left) * 2.0f));
+        const float dx = (right - left) / (float) n;
         auto yOf = [&] (float v) { return cy - half * signedPos (v * gain, linear, 3.0f * (float) headIndex()); };
 
-        // quadratic curve through the middle of each segment: smooth, but the peaks stay where they are
-        auto addEdge = [&] (juce::Path& path, const float* v, bool forward, bool first)
+        std::vector<float> hi ((size_t) n), lo ((size_t) n);
+        for (int i = 0; i < n; ++i)
         {
-            const int n = skop::numCols;
-            auto pt = [&] (int i) { return juce::Point<float> (left + dx * ((float) i + 0.5f), yOf (v[i])); };
-            auto at = [&] (int k) { return pt (forward ? k : n - 1 - k); };
-            if (first) path.startNewSubPath (at (0)); else path.lineTo (at (0));
-            for (int k = 1; k < n - 1; ++k)
-            {
-                const auto p = at (k), q = at (k + 1);
-                path.quadraticTo (p, (p + q) * 0.5f);
-            }
-            path.lineTo (at (n - 1));
-        };
+            const int a = i * skop::numCols / n, b = juce::jmax (a + 1, (i + 1) * skop::numCols / n);
+            float mxv = smx[c][a], mnv = smn[c][a];
+            for (int k = a + 1; k < b; ++k) { mxv = juce::jmax (mxv, smx[c][k]); mnv = juce::jmin (mnv, smn[c][k]); }
+            hi[(size_t) i] = mxv; lo[(size_t) i] = mnv;
+        }
+        // join neighbouring pixels so a fast wave fills solid instead of leaving gaps at the zero crossings
+        { auto h = hi; auto l = lo;
+          for (int i = 1; i < n; ++i) { hi[(size_t) i] = juce::jmax (hi[(size_t) i], h[(size_t) i - 1]); lo[(size_t) i] = juce::jmin (lo[(size_t) i], l[(size_t) i - 1]); } }
 
         juce::Path path;
-        addEdge (path, smx[c], true, true);
-        addEdge (path, smn[c], false, false);
+        path.startNewSubPath (left, yOf (hi[0]));
+        for (int i = 0; i < n; ++i)
+        {
+            path.lineTo (left + dx * (float) i, yOf (hi[(size_t) i]));
+            path.lineTo (left + dx * (float) (i + 1), yOf (hi[(size_t) i]));
+        }
+        for (int i = n - 1; i >= 0; --i)
+        {
+            path.lineTo (left + dx * (float) (i + 1), yOf (lo[(size_t) i]));
+            path.lineTo (left + dx * (float) i, yOf (lo[(size_t) i]));
+        }
         path.closeSubPath();
         g.setGradientFill (fadeGradient (colour, left, right));
         g.fillPath (path);
