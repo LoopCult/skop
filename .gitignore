@@ -8,3 +8,4 @@ skin.png
 *.pem
 out/
 stage/
+Test/*.wav

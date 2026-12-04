@@ -26,7 +26,7 @@ jobs:
       - name: Installer
         shell: pwsh
         run: |
-          $env:SKOP_VERSION = "1.0.5"
+          $env:SKOP_VERSION = "1.1.0"
           choco install innosetup -y --no-progress
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\skop.iss
       - uses: actions/upload-artifact@v4

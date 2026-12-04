@@ -60,6 +60,7 @@ static int snapshot (const juce::File& file, int width)
         if (auto* c = std::getenv ("CH")) setParam (p, "channels", (float) std::atoi (c));       // 0 Left, 1 Both, 2 Split, 3 Right, 4 M/S
         if (auto* sc = std::getenv ("SCALE")) setParam (p, "scale", (float) std::atoi (sc));      // 0 dB, 1 Lin
         if (std::getenv ("AUTOZOOM")) setParam (p, "autoZoom", 1.0f);
+        if (std::getenv ("COLOR")) setParam (p, "color", 1.0f);
     };
     if (loop.getNumSamples() > 0) applyEnv();
     if (loop.getNumSamples() > 0)
@@ -213,6 +214,37 @@ int main (int argc, char** argv)
                     ok = ok && img.isValid();
                 }
         check (ok, "editor renders in all modes, channel layouts and scales");
+    }
+
+
+    // 5. Color view: the three bands (150 Hz and 2.5 kHz crossovers) and that nothing is done while Color is off
+    {
+        const double fq[3] = { 60.0, 800.0, 8000.0 };
+        for (int k = 0; k < 3; ++k)
+        {
+            auto pHeap = std::make_unique<SkopProcessor>(); auto& p = *pHeap; p.prepareToPlay (sr, bs);
+            juce::AudioBuffer<float> buf (2, bs);
+            setParam (p, "color", 1.0f);
+            run (p, buf, 48000, [fq, k] (long t) { return 0.5f * (float) std::sin (2.0 * juce::MathConstants<double>::pi * fq[k] * (double) t / 48000.0); });
+            float peak[3] = { 0, 0, 0 };
+            for (int b = 0; b < 3; ++b)
+                for (int i = 0; i < skop::numCols; ++i) peak[b] = juce::jmax (peak[b], p.data.bandPeak[b][skop::L][i].load());
+            const char* name[3] = { "60 Hz lands in the low band", "800 Hz lands in the mid band", "8 kHz lands in the high band" };
+            check (peak[k] > 0.4f && peak[(k + 1) % 3] < 0.1f * peak[k] + 0.02f && peak[(k + 2) % 3] < 0.1f * peak[k] + 0.02f, name[k]);
+
+            static float mn[skop::numChans][skop::numCols], mx[skop::numChans][skop::numCols];
+            static float bp[skop::numBands][skop::numChans][skop::numCols];
+            setParam (p, "mode", 1.0f);
+            skop::buildAudioColumns (p.data, 50.0, 2, mn, mx, 0.0, bp);
+            float apk = 0.0f; for (int i = 0; i < skop::numCols; ++i) apk = juce::jmax (apk, bp[k][skop::L][i]);
+            check (std::abs (apk - peak[k]) < 0.1f, "audio mode: same band peaks as sync mode");
+        }
+        auto pHeap = std::make_unique<SkopProcessor>(); auto& p = *pHeap; p.prepareToPlay (sr, bs);
+        juce::AudioBuffer<float> buf (2, bs);
+        run (p, buf, 24000, [] (long t) { return 0.5f * (float) std::sin ((double) t * 0.1); });
+        float any = 0.0f;
+        for (int b = 0; b < 3; ++b) for (int i = 0; i < skop::numCols; ++i) any = juce::jmax (any, p.data.bandPeak[b][skop::L][i].load());
+        check (any == 0.0f, "color off: bands are not computed");
     }
 
     std::printf (fails == 0 ? "ALL OK\n" : "FAILURES: %d\n", fails);

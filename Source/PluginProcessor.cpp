@@ -18,6 +18,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout SkopProcessor::createLayout(
     l.add (std::make_unique<AudioParameterChoice> (ParameterID { "scale", 1 }, "Scale", StringArray { "dB", "Lin" }, 0));
     l.add (std::make_unique<AudioParameterChoice> (ParameterID { "headroom", 1 }, "Headroom", StringArray { "0 dB", "+3 dB", "+6 dB", "+9 dB", "+12 dB" }, 0));
     l.add (std::make_unique<AudioParameterBool> (ParameterID { "freeze", 1 }, "Freeze", false));
+    l.add (std::make_unique<AudioParameterBool> (ParameterID { "color", 1 }, "Color", false));
     return l;
 }
 
@@ -27,6 +28,7 @@ SkopProcessor::SkopProcessor()
       apvts (*this, nullptr, "STATE", createLayout())
 {
     pSyncLen = apvts.getRawParameterValue ("syncLen");
+    pColor = apvts.getRawParameterValue ("color");
 }
 
 bool SkopProcessor::isBusesLayoutSupported (const BusesLayout& l) const
@@ -40,6 +42,7 @@ void SkopProcessor::prepareToPlay (double sampleRate, int)
     sr = sampleRate;
     data.sampleRate.store (sampleRate);
     freeQ = 0.0;
+    for (auto& sp : split) sp.prepare (sampleRate);
 }
 
 // The audio passes through untouched; the scope only listens.
@@ -75,6 +78,10 @@ void SkopProcessor::processBlock (juce::AudioBuffer<float>& buf, juce::MidiBuffe
     const int idx = juce::jlimit (0, 4, juce::roundToInt (pSyncLen->load()));
     const double winQ = syncFractions[idx] * barQ;
 
+    const bool color = pColor->load() > 0.5f;
+    if (color && ! colorWas) for (auto& sp : split) sp.clear();
+    colorWas = color;
+
     auto& d = data;
     uint32_t w = d.ringWrite.load (std::memory_order_relaxed);
     int curCol = d.cursor.load (std::memory_order_relaxed);
@@ -99,6 +106,21 @@ void SkopProcessor::processBlock (juce::AudioBuffer<float>& buf, juce::MidiBuffe
             const float hi = fresh ? v[c] : juce::jmax (v[c], d.colMax[c][col].load (std::memory_order_relaxed));
             d.colMin[c][col].store (lo, std::memory_order_relaxed);
             d.colMax[c][col].store (hi, std::memory_order_relaxed);
+        }
+
+        if (color)
+        {
+            float bl[skop::numBands], br[skop::numBands];
+            split[0].process (vl, bl);
+            split[1].process (vr, br);
+            for (int b = 0; b < skop::numBands; ++b)
+            {
+                d.bandRing[b][0][(w - 1) & skop::ringMask].store (skop::packBand (bl[b]), std::memory_order_relaxed);
+                d.bandRing[b][1][(w - 1) & skop::ringMask].store (skop::packBand (br[b]), std::memory_order_relaxed);
+                const float bv[skop::numChans] = { std::abs (bl[b]), std::abs (br[b]), std::abs (0.5f * (bl[b] + br[b])), std::abs (0.5f * (bl[b] - br[b])) };
+                for (int c = 0; c < skop::numChans; ++c)
+                    d.bandPeak[b][c][col].store (fresh ? bv[c] : juce::jmax (bv[c], d.bandPeak[b][c][col].load (std::memory_order_relaxed)), std::memory_order_relaxed);
+            }
         }
     }
 

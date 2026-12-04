@@ -110,6 +110,7 @@ public:
         pScale = proc.apvts.getRawParameterValue ("scale");
         pFreeze = proc.apvts.getRawParameterValue ("freeze");
         pHead = proc.apvts.getRawParameterValue ("headroom");
+        pColor = proc.apvts.getRawParameterValue ("color");
         startTimerHz (30);
     }
 
@@ -120,11 +121,13 @@ public:
         if (pFreeze->load() < 0.5f)
         {
             const int ch = juce::roundToInt (pChan->load());
+            const bool color = pColor->load() > 0.5f;
             if (pMode->load() > 0.5f)
             {
                 const int ai = juce::roundToInt (pAudio->load());
                 skop::buildAudioColumns (proc.data, proc.audioWindowMs (ai), ch == 0 ? 0 : ch == 3 ? 1 : 2, mn, mx,
-                                         ai >= SkopProcessor::firstBarChoice ? SkopProcessor::syncFractions[ai - SkopProcessor::firstBarChoice] * proc.barQuarters.load() : 0.0);
+                                         ai >= SkopProcessor::firstBarChoice ? SkopProcessor::syncFractions[ai - SkopProcessor::firstBarChoice] * proc.barQuarters.load() : 0.0,
+                                         color ? bandPk : nullptr);
                 cursor = -1;
             }
             else
@@ -136,7 +139,13 @@ public:
                         mx[c][i] = proc.data.colMax[c][i].load (std::memory_order_relaxed);
                     }
                 cursor = proc.data.cursor.load (std::memory_order_relaxed);
+                if (color)
+                    for (int b = 0; b < skop::numBands; ++b)
+                        for (int c = 0; c < skop::numChans; ++c)
+                            for (int i = 0; i < skop::numCols; ++i)
+                                bandPk[b][c][i] = proc.data.bandPeak[b][c][i].load (std::memory_order_relaxed);
             }
+            if (color) shapeBands();
         }
 
         // auto zoom: lift the loudest visible peak to about 90% of the height. The peak is held for 3 s and
@@ -160,6 +169,7 @@ public:
         g.fillRoundedRectangle (b, 4.0f);
 
         const bool linear = pScale->load() > 0.5f;
+        const bool color = pColor->load() > 0.5f;
         const float hr = 3.0f * (float) headIndex();
         const float ampMax = std::pow (10.0f, hr / 20.0f);
         const float gain = pAuto->load() > 0.5f ? autoGain : std::pow (10.0f, pZoom->load() / 20.0f);
@@ -215,7 +225,10 @@ public:
             g.drawText (juce::String (juce::CharPointer_UTF8 (linear ? "0" : "-\xe2\x88\x9e")), 0, (int) cy - 7, 36, 14, juce::Justification::centredRight);
 
             for (auto& layer : regions[(size_t) k])
-                fillWave (g, layer.first, layer.second, cy, half, left, right, gain, linear);
+            {
+                if (color) fillBands (g, layer.first, layer.second.getAlpha() > 0.99f ? 1.0f : 0.4f, cy, half, left, right, gain, linear);
+                else       fillWave (g, layer.first, layer.second, cy, half, left, right, gain, linear);
+            }
 
             g.setGradientFill (fadeGradient (juce::Colour (0xffd8e2ea).withAlpha (0.9f), left, right));   // the zero line fades like the wave
             g.fillRect (left, (float) (int) cy, right - left, 1.0f);
@@ -355,6 +368,33 @@ private:
 
     void fillWave (juce::Graphics& g, int c, juce::Colour colour, float cy, float half, float left, float right, float gain, bool linear) const
     {
+        fillShape (g, smx[c], smn[c], colour, cy, half, left, right, gain, linear);
+    }
+
+    // Color view, "Layers": the outer edge is exactly the normal waveform (same scale, zoom and clipping), the colours inside show
+    // what the sound is made of. Blue (below 150 Hz) reaches the edge, amber (mids) and white (highs) sit inside it,
+    // each as large as the share of that band and everything above it. Where the highs dominate, the white fills the whole wave.
+    void fillBands (juce::Graphics& g, int c, float alpha, float cy, float half, float left, float right, float gain, bool linear) const
+    {
+        static const juce::Colour cols[skop::numBands] = { juce::Colour (0xff2662ff), juce::Colour (0xffeca028), juce::Colour (0xfffafafa) };
+        std::vector<float> up ((size_t) skop::numCols), dn ((size_t) skop::numCols);
+        for (int b = 0; b < skop::numBands; ++b)
+        {
+            for (int i = 0; i < skop::numCols; ++i)
+            {
+                const float lo = bandEnv[skop::Lo][c][i], mi = bandEnv[skop::Mi][c][i], hi = bandEnv[skop::Hi][c][i];
+                const float sum = lo + mi + hi;
+                const float above = sum < 1.0e-6f ? (b == skop::Lo ? 1.0f : 0.0f)
+                                                  : (b == skop::Lo ? 1.0f : b == skop::Mi ? (mi + hi) / sum : hi / sum);
+                up[(size_t) i] = smx[c][i] * above;
+                dn[(size_t) i] = smn[c][i] * above;
+            }
+            fillShape (g, up.data(), dn.data(), cols[b].withMultipliedAlpha (alpha), cy, half, left, right, gain, linear);
+        }
+    }
+
+    void fillShape (juce::Graphics& g, const float* hiArr, const float* loArr, juce::Colour colour, float cy, float half, float left, float right, float gain, bool linear) const
+    {
         // One min/max pair per half pixel (peaks are kept exactly, like a DAW waveform), so flat clipped tops stay flat.
         const int n = juce::jlimit (64, skop::numCols, (int) std::ceil ((right - left) * 2.0f));
         const float dx = (right - left) / (float) n;
@@ -364,8 +404,8 @@ private:
         for (int i = 0; i < n; ++i)
         {
             const int a = i * skop::numCols / n, b = juce::jmax (a + 1, (i + 1) * skop::numCols / n);
-            float mxv = smx[c][a], mnv = smn[c][a];
-            for (int k = a + 1; k < b; ++k) { mxv = juce::jmax (mxv, smx[c][k]); mnv = juce::jmin (mnv, smn[c][k]); }
+            float mxv = hiArr[a], mnv = loArr[a];
+            for (int k = a + 1; k < b; ++k) { mxv = juce::jmax (mxv, hiArr[k]); mnv = juce::jmin (mnv, loArr[k]); }
             hi[(size_t) i] = mxv; lo[(size_t) i] = mnv;
         }
         // join neighbouring pixels so a fast wave fills solid instead of leaving gaps at the zero crossings
@@ -389,12 +429,40 @@ private:
         g.fillPath (path);
     }
 
+    // Color view: a calm envelope per band (instant attack, release by time: slow for the lows, fast for the highs), so the
+    // colours do not flicker with the waves themselves; only the shares between the bands are taken from it
+    void shapeBands()
+    {
+        double colSec;
+        if (pMode->load() > 0.5f)
+            colSec = proc.audioWindowMs (juce::roundToInt (pAudio->load())) * 0.001 / skop::numCols;
+        else
+            colSec = SkopProcessor::syncFractions[juce::jlimit (0, 4, juce::roundToInt (pSync->load()))] * proc.barQuarters.load() * 60.0
+                     / juce::jmax (20.0, proc.hostBpm.load()) / skop::numCols;
+        static const double tau[skop::numBands] = { 0.020, 0.006, 0.0015 };
+        for (int b = 0; b < skop::numBands; ++b)
+        {
+            const float k = (float) (1.0 - std::exp (-colSec / tau[b]));
+            for (int c = 0; c < skop::numChans; ++c)
+            {
+                float a = 0.0f;
+                for (int i = 0; i < skop::numCols; ++i)
+                {
+                    const float e = bandPk[b][c][i];
+                    a = e > a ? e : a + (e - a) * k;
+                    bandEnv[b][c][i] = a;
+                }
+            }
+        }
+    }
+
     void timerCallback() override { refresh(); }
 
     SkopProcessor& proc;
-    std::atomic<float> *pMode, *pSync, *pAudio, *pChan, *pZoom, *pAuto, *pScale, *pFreeze, *pHead;
+    std::atomic<float> *pMode, *pSync, *pAudio, *pChan, *pZoom, *pAuto, *pScale, *pFreeze, *pHead, *pColor;
     float mn[skop::numChans][skop::numCols] {}, mx[skop::numChans][skop::numCols] {};
     float smn[skop::numChans][skop::numCols] {}, smx[skop::numChans][skop::numCols] {};   // smoothed copies for drawing
+    float bandPk[skop::numBands][skop::numChans][skop::numCols] {}, bandEnv[skop::numBands][skop::numChans][skop::numCols] {};   // Color view
     int cursor = -1;
     float autoGain = 1.0f, peakHold = 0.0f, holdLeft = 0.0f;
 };
@@ -612,6 +680,10 @@ SkopEditor::SkopEditor (SkopProcessor& p)
 
     autoBtn.setButtonText ("Auto");
     freezeBtn.setButtonText ("Freeze");
+    colorBtn.setButtonText ("Color");
+    colorBtn.setMouseCursor (juce::MouseCursor::PointingHandCursor);
+    addAndMakeVisible (colorBtn);
+    colorAtt = std::make_unique<ButtonAtt> (st, "color", colorBtn);
     autoBtn.setMouseCursor (juce::MouseCursor::PointingHandCursor);
     freezeBtn.setMouseCursor (juce::MouseCursor::PointingHandCursor);
     addAndMakeVisible (autoBtn);
@@ -651,21 +723,22 @@ void SkopEditor::resized()
     const int margin = 8, barH = 30, barY = H - margin - barH;
     scope->setBounds (margin, headerH + margin, W - 2 * margin, barY - 6 - (headerH + margin));
 
-    stepSync->setBounds (margin, barY, 132, barH);
-    stepAudio->setBounds (margin, barY, 132, barH);
-    modeSel->setBounds (148, barY, 104, barH);
-    zoomBox->setBounds (264, barY, 100, barH);
-    autoBtn.setBounds (372, barY, 52, barH);
-    chanSel->setBounds (436, barY, 250, barH);
-    scaleSel->setBounds (694, barY, 76, barH);
-    freezeBtn.setBounds (778, barY, 74, barH);
+    stepSync->setBounds (margin, barY, 120, barH);
+    stepAudio->setBounds (margin, barY, 120, barH);
+    modeSel->setBounds (134, barY, 100, barH);
+    zoomBox->setBounds (240, barY, 100, barH);
+    autoBtn.setBounds (346, barY, 48, barH);
+    chanSel->setBounds (400, barY, 240, barH);
+    scaleSel->setBounds (646, barY, 66, barH);
+    colorBtn.setBounds (718, barY, 62, barH);
+    freezeBtn.setBounds (786, barY, 66, barH);
     logoLink->setBounds (8, 3, 38, 32);
 
     if (getWidth() > 0)
         proc.editorWidth = getWidth();
     const auto scaleT = juce::AffineTransform::scale ((float) getWidth() / (float) W);
     for (auto* c : std::vector<juce::Component*> { scope.get(), stepSync.get(), stepAudio.get(), modeSel.get(), zoomBox.get(), &autoBtn,
-                                                  chanSel.get(), scaleSel.get(), &freezeBtn, logoLink.get() })
+                                                  chanSel.get(), scaleSel.get(), &colorBtn, &freezeBtn, logoLink.get() })
         c->setTransform (scaleT);
 }
 

@@ -31,8 +31,8 @@ private:
     std::unique_ptr<juce::ParameterAttachment> modeAtt;
     std::unique_ptr<juce::ResizableCornerComponent> corner;
 
-    juce::ToggleButton autoBtn, freezeBtn;
-    std::unique_ptr<ButtonAtt> autoAtt, freezeAtt;
+    juce::ToggleButton autoBtn, freezeBtn, colorBtn;
+    std::unique_ptr<ButtonAtt> autoAtt, freezeAtt, colorAtt;
     juce::Image logo;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (SkopEditor)
