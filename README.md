@@ -2,7 +2,7 @@
 
 A free oscilloscope plugin for bass by [Loop Cult](https://loopcult.com). The audio passes through untouched; Skop only draws it.
 
-VST3, Audio Unit (macOS), Standalone. Download the installers at [loopcult.com/skop](https://loopcult.com/skop/).
+VST3 (macOS, Windows) and Audio Unit (macOS). Download the installers at [loopcult.com/skop](https://loopcult.com/skop/).
 
 ## Build
 
