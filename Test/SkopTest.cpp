@@ -1,5 +1,6 @@
 #include "../Source/PluginProcessor.h"
 #include "../Source/PluginEditor.h"
+#include <juce_audio_formats/juce_audio_formats.h>
 #include <cstdio>
 
 static void setParam (SkopProcessor& p, const char* id, float real)
@@ -26,8 +27,54 @@ static void check (bool ok, const char* what) { std::printf ("%s  %s\n", ok ? "o
 static int snapshot (const juce::File& file, int width)
 {
     auto pHeap = std::make_unique<SkopProcessor>(); auto& p = *pHeap;     // heap: the scope buffers are too big for the 1 MB Windows stack
-    p.prepareToPlay (48000.0, 512);
+    // LOOP=file.wav (and BPM=170): the picture is made from a real loop played in time with a host at that tempo
+    juce::AudioFormatManager fm; fm.registerBasicFormats();
+    juce::AudioBuffer<float> loop; double loopSr = 48000.0;
+    struct Head : juce::AudioPlayHead
+    {
+        double bpm = 120.0, ppq = 0.0;
+        juce::Optional<PositionInfo> getPosition() const override
+        {
+            PositionInfo i; i.setBpm (bpm); i.setPpqPosition (ppq); i.setIsPlaying (true);
+            i.setTimeSignature (juce::AudioPlayHead::TimeSignature { 4, 4 });
+            return i;
+        }
+    } head;
+    if (auto* lp = std::getenv ("LOOP"))
+        if (std::unique_ptr<juce::AudioFormatReader> rd (fm.createReaderFor (juce::File (lp))); rd != nullptr)
+        {
+            loopSr = rd->sampleRate;
+            loop.setSize (2, (int) rd->lengthInSamples);
+            rd->read (&loop, 0, (int) rd->lengthInSamples, 0, true, true);
+            if (rd->numChannels < 2) loop.copyFrom (1, 0, loop, 0, 0, loop.getNumSamples());
+        }
+    if (auto* b = std::getenv ("BPM")) head.bpm = std::atof (b);
+    p.prepareToPlay (loopSr, 512);
     juce::AudioBuffer<float> buf (2, 512);
+    auto applyEnv = [&]
+    {
+        if (auto* h = std::getenv ("HEAD")) setParam (p, "headroom", (float) std::atoi (h));
+        if (auto* au = std::getenv ("AUDIO")) { setParam (p, "mode", 1.0f); setParam (p, "audioLen", (float) std::atoi (au)); }
+        if (auto* sy = std::getenv ("SYNC")) setParam (p, "syncLen", (float) std::atoi (sy));
+        if (auto* z = std::getenv ("ZOOM")) setParam (p, "zoom", (float) std::atof (z));
+        if (auto* c = std::getenv ("CH")) setParam (p, "channels", (float) std::atoi (c));       // 0 Left, 1 Both, 2 Split, 3 Right, 4 M/S
+        if (auto* sc = std::getenv ("SCALE")) setParam (p, "scale", (float) std::atoi (sc));      // 0 dB, 1 Lin
+        if (std::getenv ("AUTOZOOM")) setParam (p, "autoZoom", 1.0f);
+    };
+    if (loop.getNumSamples() > 0) applyEnv();
+    if (loop.getNumSamples() > 0)
+    {
+        p.setPlayHead (&head);
+        const int total = loop.getNumSamples() / 512 * 512;
+        juce::MidiBuffer midi;
+        for (int pos = 0; pos < total; pos += 512)
+        {
+            for (int ch = 0; ch < 2; ++ch) buf.copyFrom (ch, 0, loop, ch, pos, 512);
+            head.ppq = (double) pos / loopSr * head.bpm / 60.0;
+            p.processBlock (buf, midi);
+        }
+    }
+    else
     // a bass hit every beat: decaying 55 Hz with a bit of harmonic drive
     run (p, buf, 96000, [] (long t)
     {
@@ -38,10 +85,7 @@ static int snapshot (const juce::File& file, int width)
         if (std::getenv ("CLIP")) return (float) juce::jlimit (-0.8, 0.8, 4.0 * env * x);   // hard-clipped kick
         return (float) (0.9 * env * std::tanh (2.2 * x));
     });
-    if (auto* h = std::getenv ("HEAD")) setParam (p, "headroom", (float) std::atoi (h));
-    if (auto* au = std::getenv ("AUDIO")) { setParam (p, "mode", 1.0f); setParam (p, "audioLen", (float) std::atoi (au)); }
-    if (auto* sy = std::getenv ("SYNC")) setParam (p, "syncLen", (float) std::atoi (sy));
-    if (auto* z = std::getenv ("ZOOM")) setParam (p, "zoom", (float) std::atof (z));
+    applyEnv();
     std::unique_ptr<juce::AudioProcessorEditor> ed (p.createEditor());
     ed->setVisible (true);
     if (width > 0) ed->setSize (width, juce::roundToInt ((float) width * 420.0f / 860.0f));
