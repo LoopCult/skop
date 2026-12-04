@@ -12,10 +12,10 @@ Formats: VST3, Audio Unit (macOS), Standalone. macOS 11+ (Apple Silicon and Inte
 
 ## Download
 
-Installers (macOS `.pkg`, Windows `.exe`) are on the
-[Releases](https://github.com/LoopCult/skop/releases) page.
+Skop is free. Get the installers (macOS `.pkg`, Windows `.exe`) at
+[loopcult.com/skop](https://loopcult.com/skop/).
 
-* macOS: signed and notarized by Apple.
+* macOS: signed and notarized by Apple. Tested on macOS 15 and newer; built for macOS 11+.
 * Windows: not code-signed. SmartScreen may show "Windows protected your PC";
   choose **More info -> Run anyway**.
 
