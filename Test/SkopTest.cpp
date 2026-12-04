@@ -63,7 +63,7 @@ static int snapshot (const juce::File& file, int width)
         if (std::getenv ("COLOR")) setParam (p, "color", 1.0f);
     };
     if (loop.getNumSamples() > 0) applyEnv();
-    if (loop.getNumSamples() > 0)
+    if (loop.getNumSamples() > 0 && std::getenv ("FRAMES") == nullptr)
     {
         p.setPlayHead (&head);
         const int total = loop.getNumSamples() / 512 * 512;
@@ -90,6 +90,37 @@ static int snapshot (const juce::File& file, int width)
     std::unique_ptr<juce::AudioProcessorEditor> ed (p.createEditor());
     ed->setVisible (true);
     if (width > 0) ed->setSize (width, juce::roundToInt ((float) width * 420.0f / 860.0f));
+    // FRAMES=dir (with LOOP, BPM, FPS, COLOR_AT=seconds): plays the loop and writes one picture per video frame
+    if (auto* fd = std::getenv ("FRAMES"); fd != nullptr && loop.getNumSamples() > 0)
+    {
+        const int fps = std::getenv ("FPS") ? std::atoi (std::getenv ("FPS")) : 30;
+        const double colorAt = std::getenv ("COLOR_AT") ? std::atof (std::getenv ("COLOR_AT")) : -1.0;
+        const long total = loop.getNumSamples() / 512 * 512;
+        const long nFrames = (long) ((double) total / loopSr * fps);
+        p.setPlayHead (&head);
+        juce::MidiBuffer midi;
+        long pos = 0;
+        juce::File dir (fd); dir.createDirectory();
+        for (long k = 0; k < nFrames; ++k)
+        {
+            const long target = (long) ((double) k * loopSr / fps);
+            for (; pos <= target && pos < total; pos += 512)
+            {
+                for (int ch = 0; ch < 2; ++ch) buf.copyFrom (ch, 0, loop, ch, (int) pos, 512);
+                head.ppq = (double) pos / loopSr * head.bpm / 60.0;
+                p.processBlock (buf, midi);
+            }
+            if (colorAt >= 0.0 && (double) k / fps >= colorAt) setParam (p, "color", 1.0f);
+            static_cast<SkopEditor*> (ed.get())->refreshForTest();
+            auto frame = ed->createComponentSnapshot (ed->getLocalBounds(), true, 2.0f);
+            juce::FileOutputStream fo (dir.getChildFile (juce::String::formatted ("f%05ld.png", k)));
+            fo.setPosition (0); fo.truncate();
+            juce::PNGImageFormat().writeImageToStream (frame, fo);
+        }
+        std::printf ("frames: %ld written to %s\n", nFrames, fd);
+        ed.reset();
+        return 0;
+    }
     static_cast<SkopEditor*> (ed.get())->refreshForTest();
     auto img = ed->createComponentSnapshot (ed->getLocalBounds(), true, 2.0f);
     juce::FileOutputStream os (file);
